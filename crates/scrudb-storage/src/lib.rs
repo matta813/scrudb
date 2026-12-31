@@ -3,13 +3,16 @@
 pub mod backup;
 pub mod buffer_pool;
 pub mod checkpoint;
+pub mod clog;
 pub mod compression;
 pub mod disk;
 pub mod eviction;
 pub mod fsm;
 pub mod heap;
+pub mod lock_manager;
 pub mod manifest;
 pub mod metrics;
+pub mod mvcc;
 pub mod page;
 pub mod recovery;
 pub mod toast;
@@ -26,13 +29,24 @@ pub use checkpoint::{
     MASTER_RECORD_FILENAME, MASTER_RECORD_MAGIC, MasterRecord, load_master_record,
     save_master_record,
 };
+pub use clog::{
+    CLOG_ENTRIES_PER_PAGE, CLOG_ENTRY_SIZE, CLOG_PAGE_FILE_SIZE, CLOG_PAGE_MAGIC,
+    CLOG_PAGE_PAYLOAD_SIZE, CommitLog, Timestamp, TxnState, clog_page_path,
+};
 pub use compression::{CompressionAlgo, compress, compression_ratio, decompress};
 pub use disk::{FileDiskManager, MemoryDisk, StorageDevice};
 pub use eviction::{EvictionPolicy, FrameId, SieveReplacer};
 pub use fsm::{FSM_BUCKET_BYTES, FreeSpaceMap};
 pub use heap::HeapTable;
+pub use lock_manager::{
+    LockManager, LockMode, LockOutcome, LockTarget, LockWaitPolicy, SQLSTATE_LOCK_NOT_AVAILABLE,
+};
 pub use manifest::{DatabaseManifest, MANIFEST_FORMAT_VERSION, MANIFEST_MAGIC, TableManifestEntry};
 pub use metrics::{MetricsSnapshot, StorageMetrics};
+pub use mvcc::{
+    IsolationLevel, MvccStore, RowKey, Snapshot, SsiTracker, TransactionManager, TupleVersion,
+    VacuumStats, VersionChain, VersionHeader, VersionId,
+};
 pub use page::{
     PAGE_HEADER_SIZE, PAGE_SIZE, PageHeader, PageId, PageType, RowId, SLOT_SIZE, SlottedPage,
 };

@@ -9,6 +9,7 @@ description = "Vectorized columnar execution engine for scrudb."
 [dependencies]
 scrudb-common = { path = "../scrudb-common" }
 scrudb-planner = { path = "../scrudb-planner" }
+scrudb-sql = { path = "../scrudb-sql" }
 scrudb-storage = { path = "../scrudb-storage" }
 
 [lints]

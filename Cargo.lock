@@ -26,6 +26,7 @@ version = "0.1.0"
 dependencies = [
  "scrudb-common",
  "scrudb-planner",
+ "scrudb-sql",
  "scrudb-storage",
 ]
 
