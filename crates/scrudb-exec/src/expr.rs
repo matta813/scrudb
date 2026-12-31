@@ -601,6 +601,40 @@ fn eval_scalar_function(name: &str, args: &[ScalarValue]) -> Result<ScalarValue>
             Some(ScalarValue::Null) | None => Ok(ScalarValue::Null),
             Some(v) => Ok(ScalarValue::Text(v.to_display_string().to_lowercase())),
         },
+        "GREATEST" => {
+            let mut best: Option<ScalarValue> = None;
+            for v in args {
+                if matches!(v, ScalarValue::Null) {
+                    continue;
+                }
+                match &best {
+                    None => best = Some(v.clone()),
+                    Some(cur) => {
+                        if v.to_display_string() > cur.to_display_string() {
+                            best = Some(v.clone());
+                        }
+                    }
+                }
+            }
+            Ok(best.unwrap_or(ScalarValue::Null))
+        }
+        "LEAST" => {
+            let mut best: Option<ScalarValue> = None;
+            for v in args {
+                if matches!(v, ScalarValue::Null) {
+                    continue;
+                }
+                match &best {
+                    None => best = Some(v.clone()),
+                    Some(cur) => {
+                        if v.to_display_string() < cur.to_display_string() {
+                            best = Some(v.clone());
+                        }
+                    }
+                }
+            }
+            Ok(best.unwrap_or(ScalarValue::Null))
+        }
         "SET_CONFIG" => Ok(args.get(1).cloned().unwrap_or(ScalarValue::Null)),
         "CURRENT_SETTING" => Ok(ScalarValue::Text("UTC".to_string())),
         "VERSION" => Ok(ScalarValue::Text(

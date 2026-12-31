@@ -285,7 +285,9 @@ impl Database {
             return Ok(out);
         }
 
-        let statements = parse_sql(trimmed).map_err(|e| ApiError::Sql(e.to_string()))?;
+        let rewritten = rewrite_insert_select_unnest(trimmed);
+        let sql_to_parse = rewritten.as_deref().unwrap_or(trimmed);
+        let statements = parse_sql(sql_to_parse).map_err(|e| ApiError::Sql(e.to_string()))?;
         if statements.is_empty() {
             return Err(ApiError::EmptySql);
         }
@@ -695,6 +697,157 @@ fn record_table_constraint(state: &mut DatabaseState, table_name: &str, tc: &Tab
     });
 }
 
+fn parse_pg_array_literal(lit: &str) -> Option<Vec<Option<String>>> {
+    let inner = lit.strip_prefix('{')?.strip_suffix('}')?;
+    if inner.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut out = Vec::new();
+    let chars: Vec<char> = inner.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '"' {
+            i += 1;
+            let mut s = String::new();
+            while i < chars.len() {
+                if chars[i] == '\\' && i + 1 < chars.len() {
+                    s.push(chars[i + 1]);
+                    i += 2;
+                } else if chars[i] == '"' {
+                    i += 1;
+                    break;
+                } else {
+                    s.push(chars[i]);
+                    i += 1;
+                }
+            }
+            out.push(Some(s));
+            if i < chars.len() && chars[i] == ',' {
+                i += 1;
+            }
+        } else {
+            let start = i;
+            while i < chars.len() && chars[i] != ',' {
+                i += 1;
+            }
+            let raw: String = chars[start..i].iter().collect();
+            if raw.eq_ignore_ascii_case("NULL") {
+                out.push(None);
+            } else {
+                out.push(Some(raw));
+            }
+            if i < chars.len() && chars[i] == ',' {
+                i += 1;
+            }
+        }
+    }
+    Some(out)
+}
+
+fn rewrite_insert_select_unnest(sql: &str) -> Option<String> {
+    let upper = sql.to_ascii_uppercase();
+    if !upper.starts_with("INSERT INTO ") {
+        return None;
+    }
+    let marker = " SELECT * FROM UNNEST(";
+    let marker_idx = upper.find(marker)?;
+    let prefix = &sql[..marker_idx];
+    let after_unnest = &sql[marker_idx + marker.len()..];
+
+    // Find the matching closing ')' for UNNEST(...)
+    let mut depth = 1usize;
+    let mut in_single = false;
+    let bytes = after_unnest.as_bytes();
+    let mut end_idx = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+        } else if b == b'\'' {
+            in_single = true;
+        } else if b == b'(' {
+            depth += 1;
+        } else if b == b')' {
+            depth -= 1;
+            if depth == 0 {
+                end_idx = Some(i);
+                break;
+            }
+        }
+        i += 1;
+    }
+    let end_idx = end_idx?;
+    let args_str = &after_unnest[..end_idx];
+    let suffix = &after_unnest[end_idx + 1..];
+
+    // Parse each single-quoted PG array literal argument inside UNNEST(...)
+    let mut columns: Vec<Vec<Option<String>>> = Vec::new();
+    let mut pos = 0;
+    let ab = args_str.as_bytes();
+    while pos < ab.len() {
+        while pos < ab.len() && (ab[pos].is_ascii_whitespace() || ab[pos] == b'(') {
+            pos += 1;
+        }
+        if pos >= ab.len() {
+            break;
+        }
+        if ab[pos] != b'\'' {
+            return None;
+        }
+        pos += 1;
+        let mut lit = String::new();
+        while pos < ab.len() {
+            if ab[pos] == b'\'' {
+                if pos + 1 < ab.len() && ab[pos + 1] == b'\'' {
+                    lit.push('\'');
+                    pos += 2;
+                    continue;
+                }
+                pos += 1;
+                break;
+            }
+            let ch = args_str[pos..].chars().next()?;
+            lit.push(ch);
+            pos += ch.len_utf8();
+        }
+        columns.push(parse_pg_array_literal(&lit)?);
+        // Skip cast/whitespace/parens until next ',' or end
+        while pos < ab.len() && ab[pos] != b',' {
+            pos += 1;
+        }
+        if pos < ab.len() && ab[pos] == b',' {
+            pos += 1;
+        }
+    }
+
+    if columns.is_empty() {
+        return None;
+    }
+    let row_count = columns[0].len();
+    if row_count == 0 {
+        return None;
+    }
+    let mut tuples = Vec::with_capacity(row_count);
+    for r in 0..row_count {
+        let mut vals = Vec::with_capacity(columns.len());
+        for col in &columns {
+            match col.get(r).and_then(|v| v.as_deref()) {
+                None => vals.push("NULL".to_string()),
+                Some(v) => vals.push(format!("'{}'", v.replace('\'', "''"))),
+            }
+        }
+        tuples.push(format!("({})", vals.join(", ")));
+    }
+    Some(format!("{prefix} VALUES {}{suffix}", tuples.join(", ")))
+}
+
 fn extract_relname_filter(sql: &str) -> Option<String> {
     let lower = sql.to_ascii_lowercase();
     let needle = "relname = '";
@@ -785,6 +938,42 @@ fn try_pg_introspection_query(state: &DatabaseState, sql: &str) -> Option<QueryO
             message: None,
         });
     }
+    if lower.contains("from pg_attribute") && lower.contains("attname") {
+        let table_filter = extract_relname_filter(sql);
+        let mut rows: Vec<Vec<String>> = Vec::new();
+        if let Some(tbl) = &table_filter
+            && let Some(meta) = state.catalog.get_table(None, tbl)
+        {
+            for col in &meta.columns {
+                rows.push(vec![
+                    col.name.clone(),
+                    if col.nullable { "t" } else { "f" }.to_string(),
+                    "NULL".to_string(),
+                    "NULL".to_string(),
+                    if col.name.eq_ignore_ascii_case("id") {
+                        "t"
+                    } else {
+                        "f"
+                    }
+                    .to_string(),
+                    "NULL".to_string(),
+                ]);
+            }
+        }
+        return Some(QueryOutput {
+            columns: vec![
+                "column_name".into(),
+                "is_nullable".into(),
+                "column_default".into(),
+                "collation".into(),
+                "is_autofield".into(),
+                "column_comment".into(),
+            ],
+            rows,
+            affected_rows: 0,
+            message: None,
+        });
+    }
     if lower.contains("information_schema.columns") {
         let table_filter = extract_quoted_filter(sql, "table_name");
         let column_filter = extract_quoted_filter(sql, "column_name");
@@ -814,6 +1003,14 @@ fn try_pg_introspection_query(state: &DatabaseState, sql: &str) -> Option<QueryO
         return Some(QueryOutput {
             columns,
             rows,
+            affected_rows: 0,
+            message: None,
+        });
+    }
+    if lower.contains("pg_cursors") {
+        return Some(QueryOutput {
+            columns: vec!["?column?".into()],
+            rows: Vec::new(),
             affected_rows: 0,
             message: None,
         });

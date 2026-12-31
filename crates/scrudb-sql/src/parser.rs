@@ -1146,10 +1146,78 @@ impl<'a> Parser<'a> {
     // DDL: CREATE / DROP / ALTER / TRUNCATE
     // -----------------------------------------------------------------------
 
+    fn skip_constraint_attrs(&mut self) {
+        loop {
+            if self.peek() == TokenKind::Not {
+                let next_is_def_or_val = self
+                    .tokens
+                    .get(self.pos + 1)
+                    .map(|t| {
+                        t.lexeme.eq_ignore_ascii_case("DEFERRABLE")
+                            || t.lexeme.eq_ignore_ascii_case("VALID")
+                    })
+                    .unwrap_or(false);
+                if next_is_def_or_val {
+                    self.advance();
+                    self.advance();
+                    continue;
+                }
+                break;
+            }
+            if self.eat_ident_keyword("DEFERRABLE")
+                || self.eat_ident_keyword("INITIALLY")
+                || self.eat_ident_keyword("DEFERRED")
+                || self.eat_ident_keyword("IMMEDIATE")
+            {
+                continue;
+            }
+            break;
+        }
+    }
+
+    fn eat_ident_keyword(&mut self, kw: &str) -> bool {
+        if self.peek() == TokenKind::Ident && self.current().lexeme.eq_ignore_ascii_case(kw) {
+            self.advance();
+            true
+        } else {
+            false
+        }
+    }
+
     fn parse_create(&mut self) -> Result<Statement, SqlSyntaxError> {
         let start = self.expect(TokenKind::Create)?.span;
+        let _or_replace = if self.eat(TokenKind::Or).is_some() {
+            if !self.eat_ident_keyword("REPLACE") {
+                return Err(self.err_unexpected(&["REPLACE"]));
+            }
+            true
+        } else {
+            false
+        };
         let temporary =
             self.eat(TokenKind::Temp).is_some() || self.eat(TokenKind::Temporary).is_some();
+
+        if self.eat_ident_keyword("FUNCTION")
+            || self.eat_ident_keyword("PROCEDURE")
+            || self.eat_ident_keyword("TRIGGER")
+            || (self.eat(TokenKind::Constraint).is_some() && self.eat_ident_keyword("TRIGGER"))
+        {
+            while !matches!(self.peek(), TokenKind::Semicolon | TokenKind::Eof) {
+                self.advance();
+            }
+            return Ok(Statement::Set(SetStmt {
+                name: ObjectName {
+                    parts: vec![Ident {
+                        value: "scrudb_ddl_noop".to_string(),
+                        quoted: false,
+                        span: start,
+                    }],
+                    span: start,
+                },
+                value: None,
+                span: start,
+            }));
+        }
 
         match self.peek() {
             TokenKind::Table => Ok(Statement::CreateTable(
@@ -1349,6 +1417,7 @@ impl<'a> Parser<'a> {
                 self.expect(TokenKind::LParen)?;
                 let columns = self.parse_comma_list(Self::parse_ident)?;
                 self.expect(TokenKind::RParen)?;
+                self.skip_constraint_attrs();
                 Ok(TableConstraint::PrimaryKey { name, columns })
             }
             TokenKind::Unique => {
@@ -1356,6 +1425,7 @@ impl<'a> Parser<'a> {
                 self.expect(TokenKind::LParen)?;
                 let columns = self.parse_comma_list(Self::parse_ident)?;
                 self.expect(TokenKind::RParen)?;
+                self.skip_constraint_attrs();
                 Ok(TableConstraint::Unique { name, columns })
             }
             TokenKind::Foreign => {
@@ -1620,6 +1690,28 @@ impl<'a> Parser<'a> {
             "TYPE".to_string()
         } else if self.eat(TokenKind::Schema).is_some() {
             "SCHEMA".to_string()
+        } else if self.eat_ident_keyword("TRIGGER") || self.eat_ident_keyword("FUNCTION") {
+            let mut names = Vec::new();
+            while !matches!(self.peek(), TokenKind::Semicolon | TokenKind::Eof) {
+                if let TokenKind::Ident | TokenKind::QuotedIdent = self.peek()
+                    && names.is_empty()
+                {
+                    let kw = self.current().lexeme.to_ascii_uppercase();
+                    if kw != "IF"
+                        && kw != "EXISTS"
+                        && let Ok(n) = self.parse_object_name()
+                    {
+                        names.push(n);
+                        continue;
+                    }
+                }
+                self.advance();
+            }
+            return Ok(Statement::DropObject {
+                kind: "OBJECT".to_string(),
+                if_exists: true,
+                names,
+            });
         } else {
             return Err(self.err_unexpected(&["TABLE", "INDEX", "VIEW", "TYPE", "SCHEMA"]));
         };
