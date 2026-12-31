@@ -1,0 +1,446 @@
+//! Configuration loading, environment overrides, and validation for `scrudb`.
+
+use std::env;
+use std::fmt;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::str::FromStr;
+
+use crate::error::{DbError, Result};
+use crate::telemetry::{LogFormat, LogLevel};
+
+/// Minimum valid buffer pool size (one 4 KiB page).
+const MIN_BUFFER_POOL_BYTES: usize = 4 * 1024;
+
+/// Write-ahead log durability mode.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
+pub enum WalSyncMode {
+    /// Call `fsync` after every commit batch.
+    #[default]
+    Fsync,
+    /// Call `fdatasync` after every commit batch.
+    Fdatasync,
+    /// Do not explicitly sync WAL writes (testing / non-durable mode).
+    None,
+}
+
+impl WalSyncMode {
+    /// Returns the lowercase string name of the sync mode.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Fsync => "fsync",
+            Self::Fdatasync => "fdatasync",
+            Self::None => "none",
+        }
+    }
+}
+
+impl fmt::Display for WalSyncMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for WalSyncMode {
+    type Err = DbError;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "fsync" => Ok(Self::Fsync),
+            "fdatasync" => Ok(Self::Fdatasync),
+            "none" | "off" => Ok(Self::None),
+            other => Err(DbError::config_error(format!(
+                "invalid wal_sync_mode '{other}'; expected fsync|fdatasync|none"
+            ))),
+        }
+    }
+}
+
+/// Runtime configuration for a `scrudb` server instance.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Config {
+    /// Directory containing database files and WAL segments.
+    pub data_dir: PathBuf,
+    /// Maximum size of the buffer pool in bytes.
+    pub buffer_pool_size_bytes: usize,
+    /// Durability mode for WAL flushes.
+    pub wal_sync_mode: WalSyncMode,
+    /// TCP bind address for client connections (e.g. `127.0.0.1:5432`).
+    pub listen_addr: String,
+    /// Maximum concurrent client connections.
+    pub max_connections: usize,
+    /// Optional path to a PEM-encoded TLS certificate file.
+    pub tls_cert: Option<PathBuf>,
+    /// Optional path to a PEM-encoded TLS private key file.
+    pub tls_key: Option<PathBuf>,
+    /// Structured log output format.
+    pub log_format: LogFormat,
+    /// Maximum verbosity level for log events.
+    pub log_level: LogLevel,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            data_dir: PathBuf::from("./data"),
+            buffer_pool_size_bytes: 64 * 1024 * 1024,
+            wal_sync_mode: WalSyncMode::Fsync,
+            listen_addr: String::from("127.0.0.1:5432"),
+            max_connections: 100,
+            tls_cert: None,
+            tls_key: None,
+            log_format: LogFormat::Pretty,
+            log_level: LogLevel::Info,
+        }
+    }
+}
+
+impl Config {
+    /// Parses a minimal TOML configuration document into a [`Config`].
+    ///
+    /// Supports `#` comments, optional `[section]` headers, quoted strings,
+    /// and integer values (with optional `_` separators). Missing keys retain
+    /// their [`Config::default`] values.
+    pub fn from_toml_str(input: &str) -> Result<Self> {
+        let mut config = Self::default();
+        let mut section: Option<&str> = None;
+
+        for (idx, raw_line) in input.lines().enumerate() {
+            let line_no = idx + 1;
+            let stripped = strip_toml_comment(raw_line).trim();
+            if stripped.is_empty() {
+                continue;
+            }
+
+            if let Some(rest) = stripped.strip_prefix('[') {
+                let name = rest.strip_suffix(']').ok_or_else(|| {
+                    DbError::config_error(format!("line {line_no}: unclosed TOML table header"))
+                })?;
+                let name = name.trim();
+                if name.is_empty() {
+                    return Err(DbError::config_error(format!(
+                        "line {line_no}: empty TOML table header"
+                    )));
+                }
+                section = Some(name);
+                continue;
+            }
+
+            let (raw_key, raw_val) = stripped.split_once('=').ok_or_else(|| {
+                DbError::config_error(format!("line {line_no}: expected 'key = value'"))
+            })?;
+            let key = raw_key.trim();
+            if key.is_empty() {
+                return Err(DbError::config_error(format!("line {line_no}: empty key")));
+            }
+            let val = parse_toml_scalar(raw_val.trim(), line_no)?;
+
+            let qualified_key = match section {
+                Some(sec) => format!("{sec}.{key}"),
+                None => key.to_string(),
+            };
+            config.apply_key_value(&qualified_key, &val, line_no)?;
+        }
+
+        Ok(config)
+    }
+
+    /// Overrides configuration fields from process environment variables prefixed with `SCRUDB_`.
+    pub fn apply_env(&mut self) -> Result<()> {
+        self.apply_env_from(env::vars())
+    }
+
+    /// Overrides configuration fields from an arbitrary iterator of `(key, value)` pairs.
+    pub fn apply_env_from<I, K, V>(&mut self, vars: I) -> Result<()>
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: AsRef<str>,
+        V: AsRef<str>,
+    {
+        for (key, value) in vars {
+            let key = key.as_ref();
+            let value = value.as_ref();
+            match key {
+                "SCRUDB_DATA_DIR" => self.data_dir = PathBuf::from(value),
+                "SCRUDB_BUFFER_POOL_SIZE_BYTES" => {
+                    self.buffer_pool_size_bytes = parse_usize(key, value)?;
+                }
+                "SCRUDB_WAL_SYNC_MODE" => {
+                    self.wal_sync_mode = WalSyncMode::from_str(value)?;
+                }
+                "SCRUDB_LISTEN_ADDR" => self.listen_addr = value.to_string(),
+                "SCRUDB_MAX_CONNECTIONS" => {
+                    self.max_connections = parse_usize(key, value)?;
+                }
+                "SCRUDB_TLS_CERT" => self.tls_cert = opt_path(value),
+                "SCRUDB_TLS_KEY" => self.tls_key = opt_path(value),
+                "SCRUDB_LOG_FORMAT" => {
+                    self.log_format = LogFormat::from_str(value)?;
+                }
+                "SCRUDB_LOG_LEVEL" => {
+                    self.log_level = LogLevel::from_str(value)?;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Validates configuration invariants and returns a [`DbError`] on failure.
+    pub fn validate(&self) -> Result<()> {
+        if self.data_dir.as_os_str().is_empty() {
+            return Err(DbError::config_error("data_dir must not be empty"));
+        }
+        if self.buffer_pool_size_bytes < MIN_BUFFER_POOL_BYTES {
+            return Err(DbError::config_error(format!(
+                "buffer_pool_size_bytes must be at least {MIN_BUFFER_POOL_BYTES}"
+            )));
+        }
+        if self.max_connections == 0 {
+            return Err(DbError::config_error(
+                "max_connections must be greater than 0",
+            ));
+        }
+        if self.listen_addr.parse::<SocketAddr>().is_err() {
+            return Err(DbError::config_error(format!(
+                "listen_addr '{}' is not a valid socket address",
+                self.listen_addr
+            )));
+        }
+        match (&self.tls_cert, &self.tls_key) {
+            (Some(_), None) | (None, Some(_)) => {
+                return Err(DbError::config_error(
+                    "tls_cert and tls_key must both be set or both be omitted",
+                ));
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn apply_key_value(&mut self, key: &str, value: &str, line_no: usize) -> Result<()> {
+        let base_key = key.rsplit_once('.').map_or(key, |(_, k)| k);
+        match base_key {
+            "data_dir" => self.data_dir = PathBuf::from(value),
+            "buffer_pool_size_bytes" => {
+                self.buffer_pool_size_bytes = parse_usize(key, value)
+                    .map_err(|e| e.with_context(format!("line {line_no}")))?;
+            }
+            "wal_sync_mode" => {
+                self.wal_sync_mode = WalSyncMode::from_str(value)
+                    .map_err(|e| e.with_context(format!("line {line_no}")))?;
+            }
+            "listen_addr" => self.listen_addr = value.to_string(),
+            "max_connections" => {
+                self.max_connections = parse_usize(key, value)
+                    .map_err(|e| e.with_context(format!("line {line_no}")))?;
+            }
+            "tls_cert" => self.tls_cert = opt_path(value),
+            "tls_key" => self.tls_key = opt_path(value),
+            "log_format" => {
+                self.log_format = LogFormat::from_str(value)
+                    .map_err(|e| e.with_context(format!("line {line_no}")))?;
+            }
+            "log_level" => {
+                self.log_level = LogLevel::from_str(value)
+                    .map_err(|e| e.with_context(format!("line {line_no}")))?;
+            }
+            _ => {
+                return Err(DbError::config_error(format!(
+                    "line {line_no}: unknown configuration key '{key}'"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn opt_path(value: &str) -> Option<PathBuf> {
+    if value.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(value))
+    }
+}
+
+fn parse_usize(key: &str, value: &str) -> Result<usize> {
+    let cleaned = value.replace('_', "");
+    cleaned
+        .parse::<usize>()
+        .map_err(|_| DbError::config_error(format!("invalid integer for '{key}': '{value}'")))
+}
+
+fn strip_toml_comment(line: &str) -> &str {
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escape = false;
+
+    for (idx, ch) in line.char_indices() {
+        if escape {
+            escape = false;
+            continue;
+        }
+        if in_double {
+            match ch {
+                '\\' => escape = true,
+                '"' => in_double = false,
+                _ => {}
+            }
+        } else if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+        } else {
+            match ch {
+                '"' => in_double = true,
+                '\'' => in_single = true,
+                '#' => return &line[..idx],
+                _ => {}
+            }
+        }
+    }
+    line
+}
+
+fn parse_toml_scalar(raw: &str, line_no: usize) -> Result<String> {
+    if raw.is_empty() {
+        return Err(DbError::config_error(format!(
+            "line {line_no}: empty value"
+        )));
+    }
+    if let Some(inner) = raw.strip_prefix('"') {
+        let content = inner.strip_suffix('"').ok_or_else(|| {
+            DbError::config_error(format!("line {line_no}: unterminated double-quoted string"))
+        })?;
+        let mut out = String::with_capacity(content.len());
+        let mut chars = content.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                match chars.next() {
+                    Some('"') => out.push('"'),
+                    Some('\\') => out.push('\\'),
+                    Some('n') => out.push('\n'),
+                    Some('r') => out.push('\r'),
+                    Some('t') => out.push('\t'),
+                    Some(other) => {
+                        return Err(DbError::config_error(format!(
+                            "line {line_no}: unsupported escape '\\{other}'"
+                        )));
+                    }
+                    None => {
+                        return Err(DbError::config_error(format!(
+                            "line {line_no}: dangling escape sequence"
+                        )));
+                    }
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        return Ok(out);
+    }
+    if let Some(inner) = raw.strip_prefix('\'') {
+        let content = inner.strip_suffix('\'').ok_or_else(|| {
+            DbError::config_error(format!("line {line_no}: unterminated single-quoted string"))
+        })?;
+        return Ok(content.to_string());
+    }
+    Ok(raw.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_config_is_valid() {
+        let cfg = Config::default();
+        assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn parses_toml_with_sections_comments_and_underscores() {
+        let toml = r#"
+            # Top-level comment
+            data_dir = "/var/lib/scrudb" # inline comment
+
+            [storage]
+            buffer_pool_size_bytes = 16_777_216
+            wal_sync_mode = "fdatasync"
+
+            [server]
+            listen_addr = '0.0.0.0:6432'
+            max_connections = 250
+            tls_cert = "/etc/scrudb/cert.pem"
+            tls_key = "/etc/scrudb/key.pem"
+
+            [logging]
+            log_format = "json"
+            log_level = "debug"
+        "#;
+
+        let cfg = Config::from_toml_str(toml).unwrap();
+        assert_eq!(cfg.data_dir, PathBuf::from("/var/lib/scrudb"));
+        assert_eq!(cfg.buffer_pool_size_bytes, 16_777_216);
+        assert_eq!(cfg.wal_sync_mode, WalSyncMode::Fdatasync);
+        assert_eq!(cfg.listen_addr, "0.0.0.0:6432");
+        assert_eq!(cfg.max_connections, 250);
+        assert_eq!(cfg.tls_cert, Some(PathBuf::from("/etc/scrudb/cert.pem")));
+        assert_eq!(cfg.tls_key, Some(PathBuf::from("/etc/scrudb/key.pem")));
+        assert_eq!(cfg.log_format, LogFormat::Json);
+        assert_eq!(cfg.log_level, LogLevel::Debug);
+        assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn applies_env_overrides() {
+        let mut cfg = Config::default();
+        cfg.apply_env_from([
+            ("SCRUDB_DATA_DIR", "/tmp/db"),
+            ("SCRUDB_BUFFER_POOL_SIZE_BYTES", "8192"),
+            ("SCRUDB_WAL_SYNC_MODE", "none"),
+            ("SCRUDB_LISTEN_ADDR", "127.0.0.1:9999"),
+            ("SCRUDB_MAX_CONNECTIONS", "4"),
+            ("SCRUDB_LOG_FORMAT", "json"),
+            ("SCRUDB_LOG_LEVEL", "warn"),
+        ])
+        .unwrap();
+
+        assert_eq!(cfg.data_dir, PathBuf::from("/tmp/db"));
+        assert_eq!(cfg.buffer_pool_size_bytes, 8192);
+        assert_eq!(cfg.wal_sync_mode, WalSyncMode::None);
+        assert_eq!(cfg.listen_addr, "127.0.0.1:9999");
+        assert_eq!(cfg.max_connections, 4);
+        assert_eq!(cfg.log_format, LogFormat::Json);
+        assert_eq!(cfg.log_level, LogLevel::Warn);
+        assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn validate_rejects_invalid_configurations() {
+        let mut cfg = Config {
+            tls_cert: Some(PathBuf::from("cert.pem")),
+            ..Config::default()
+        };
+        assert!(cfg.validate().is_err());
+
+        cfg.tls_key = Some(PathBuf::from("key.pem"));
+        cfg.max_connections = 0;
+        assert!(cfg.validate().is_err());
+
+        cfg.max_connections = 10;
+        cfg.listen_addr = "not-an-addr".to_string();
+        assert!(cfg.validate().is_err());
+
+        cfg.listen_addr = "127.0.0.1:5432".to_string();
+        cfg.buffer_pool_size_bytes = 128;
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn rejects_unknown_toml_key() {
+        let err = Config::from_toml_str("unknown_setting = 123").unwrap_err();
+        assert_eq!(err.kind(), crate::error::ErrorKind::ConfigError);
+        assert!(err.to_string().contains("unknown configuration key"));
+    }
+}

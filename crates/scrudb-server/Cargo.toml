@@ -1,0 +1,14 @@
+[package]
+name = "scrudb-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Server runtime, CLI handlers, and diagnostics for scrudb."
+
+[dependencies]
+scrudb-common = { path = "../scrudb-common" }
+scrudb-protocol = { path = "../scrudb-protocol" }
+
+[lints]
+workspace = true

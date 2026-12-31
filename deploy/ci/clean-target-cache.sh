@@ -13,19 +13,19 @@ rm -rf \
   "${target_dir}/tmp" \
   "${target_dir}"/*/incremental \
   "${target_dir}"/*/*/incremental \
-  "${target_dir}"/*/mcp-gate \
-  "${target_dir}"/*/mcp-gate.d \
-  "${target_dir}"/*/mcp_gate* \
-  "${target_dir}"/*/libmcp_gate* \
-  "${target_dir}"/*/*/mcp-gate \
-  "${target_dir}"/*/*/mcp-gate.d \
-  "${target_dir}"/*/*/mcp_gate* \
-  "${target_dir}"/*/*/libmcp_gate* \
-  "${target_dir}"/*/build/mcp-gate-* \
-  "${target_dir}"/*/build/mcp-gate \
-  "${target_dir}"/*/*/build/mcp-gate-* \
-  "${target_dir}"/*/*/build/mcp-gate \
-  "${target_dir}"/*/deps/*mcp_gate* \
-  "${target_dir}"/*/*/deps/*mcp_gate* \
-  "${target_dir}"/*/.fingerprint/mcp-gate-* \
-  "${target_dir}"/*/*/.fingerprint/mcp-gate-*
+  "${target_dir}"/*/scrudb \
+  "${target_dir}"/*/scrudb.d \
+  "${target_dir}"/*/scrudb* \
+  "${target_dir}"/*/libscrudb* \
+  "${target_dir}"/*/*/scrudb \
+  "${target_dir}"/*/*/scrudb.d \
+  "${target_dir}"/*/*/scrudb* \
+  "${target_dir}"/*/*/libscrudb* \
+  "${target_dir}"/*/build/scrudb-* \
+  "${target_dir}"/*/build/scrudb \
+  "${target_dir}"/*/*/build/scrudb-* \
+  "${target_dir}"/*/*/build/scrudb \
+  "${target_dir}"/*/deps/*scrudb* \
+  "${target_dir}"/*/*/deps/*scrudb* \
+  "${target_dir}"/*/.fingerprint/scrudb-* \
+  "${target_dir}"/*/*/.fingerprint/scrudb-*

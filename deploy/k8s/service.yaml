@@ -1,0 +1,41 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: scrudb
+  namespace: scrudb
+  labels:
+    app.kubernetes.io/name: scrudb
+    app.kubernetes.io/component: database
+    app.kubernetes.io/part-of: scrudb
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: scrudb
+    app.kubernetes.io/component: database
+  ports:
+    - name: pgwire
+      port: 5432
+      targetPort: pgwire
+      protocol: TCP
+---
+# Headless Service for stable StatefulSet DNS records (scrudb-0.scrudb-headless.scrudb.svc.cluster.local)
+apiVersion: v1
+kind: Service
+metadata:
+  name: scrudb-headless
+  namespace: scrudb
+  labels:
+    app.kubernetes.io/name: scrudb
+    app.kubernetes.io/component: database
+    app.kubernetes.io/part-of: scrudb
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    app.kubernetes.io/name: scrudb
+    app.kubernetes.io/component: database
+  ports:
+    - name: pgwire
+      port: 5432
+      targetPort: pgwire
+      protocol: TCP

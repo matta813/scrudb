@@ -1,8 +1,47 @@
-[package]
-name = "scrudb"
+[workspace]
+resolver = "3"
+members = [
+    ".",
+    "crates/scrudb-common",
+    "crates/scrudb-storage",
+    "crates/scrudb-sql",
+    "crates/scrudb-planner",
+    "crates/scrudb-exec",
+    "crates/scrudb-index",
+    "crates/scrudb-protocol",
+    "crates/scrudb-server",
+]
+
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
-description = "Eigene SQL-Datenbank in Rust."
 license = "MIT"
+repository = "https://github.com/matta813/scrudb"
+
+[workspace.lints.rust]
+unsafe_code = "warn"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+all = "warn"
+
+[package]
+name = "scrudb"
+version.workspace = true
+edition.workspace = true
+description = "Eigene SQL-Datenbank in Rust."
+license.workspace = true
+repository.workspace = true
 
 [dependencies]
+scrudb-common = { path = "crates/scrudb-common" }
+scrudb-storage = { path = "crates/scrudb-storage" }
+scrudb-sql = { path = "crates/scrudb-sql" }
+scrudb-planner = { path = "crates/scrudb-planner" }
+scrudb-exec = { path = "crates/scrudb-exec" }
+scrudb-index = { path = "crates/scrudb-index" }
+scrudb-protocol = { path = "crates/scrudb-protocol" }
+scrudb-server = { path = "crates/scrudb-server" }
+
+[lints]
+workspace = true

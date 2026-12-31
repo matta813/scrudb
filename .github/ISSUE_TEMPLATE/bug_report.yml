@@ -1,0 +1,30 @@
+name: Bug report
+description: Report a bug, crash, or SQL compatibility issue in scrudb
+title: "fix: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Description
+      description: What happened and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal SQL / Reproduction Steps
+      description: Exact SQL statements, CLI command, or client snippet.
+      render: sql
+    validations:
+      required: true
+  - type: textarea
+    id: error
+    attributes:
+      label: Error Output
+      render: text
+  - type: input
+    id: env
+    attributes:
+      label: Environment
+      placeholder: "scrudb commit/version, OS, client (psql / psycopg3 / Django)"

@@ -1,8 +1,214 @@
-fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.iter().any(|a| a == "--version" || a == "-V") {
-        println!("scrudb {}", scrudb::version());
-        return;
+//! CLI entrypoint for the `scrudb` binary.
+
+use std::io::{self, BufRead, Write};
+use std::path::Path;
+use std::process::ExitCode as ProcessExitCode;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::time::Instant;
+
+use scrudb::pgwire_server::PgServer;
+use scrudb::{Database, QueryOutput};
+use scrudb_protocol::repl::{MetaCommand, format_table, parse_meta_command};
+use scrudb_server::cli::{Command, help_text, parse_args};
+use scrudb_server::runtime::{ExitCode, handle_doctor};
+
+fn print_output(out: &QueryOutput) {
+    if !out.columns.is_empty() {
+        let cols: Vec<&str> = out.columns.iter().map(String::as_str).collect();
+        print!("{}", format_table(&cols, &out.rows));
     }
-    println!("scrudb {}", scrudb::version());
+    if let Some(msg) = &out.message {
+        println!("{msg}");
+    }
+}
+
+fn open_database(data_dir: Option<&Path>) -> Result<Database, scrudb::ApiError> {
+    match data_dir {
+        Some(dir) => Database::open(dir),
+        None => Database::open_in_memory(),
+    }
+}
+
+fn run_exec(sql: &str, data_dir: Option<&Path>) -> u8 {
+    let db = match open_database(data_dir) {
+        Ok(db) => db,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::ERROR;
+        }
+    };
+    match db.execute(sql) {
+        Ok(out) => {
+            print_output(&out);
+            ExitCode::OK
+        }
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::ERROR
+        }
+    }
+}
+
+fn run_repl(data_dir: Option<&Path>) -> u8 {
+    let db = match open_database(data_dir) {
+        Ok(db) => db,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::ERROR;
+        }
+    };
+
+    println!(
+        "scrudb {} (type \\? for help, \\q to quit)",
+        scrudb::version()
+    );
+    let stdin = io::stdin();
+    let mut stdout = io::stdout();
+    let mut buffer = String::new();
+    let mut timing = false;
+
+    loop {
+        let prompt = if buffer.is_empty() {
+            "scrudb> "
+        } else {
+            "   ...> "
+        };
+        if write!(stdout, "{prompt}").is_err() || stdout.flush().is_err() {
+            break;
+        }
+
+        let mut line = String::new();
+        match stdin.lock().read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(err) => {
+                eprintln!("error reading input: {err}");
+                return ExitCode::ERROR;
+            }
+        }
+
+        let trimmed = line.trim();
+        if buffer.is_empty() && trimmed.starts_with('\\') {
+            match parse_meta_command(trimmed) {
+                Some(Ok(MetaCommand::Quit)) => break,
+                Some(Ok(MetaCommand::Help)) => {
+                    println!(
+                        "Meta commands: \\dt (tables), \\d <table> (describe), \\timing, \\q (quit), \\? (help)"
+                    );
+                }
+                Some(Ok(MetaCommand::ToggleTiming)) => {
+                    timing = !timing;
+                    println!("Timing is {}.", if timing { "on" } else { "off" });
+                }
+                Some(Ok(MetaCommand::ListTables)) => match db.list_tables() {
+                    Ok(tables) if tables.is_empty() => println!("Did not find any relations."),
+                    Ok(tables) => {
+                        let rows = tables.into_iter().map(|t| vec![t]).collect::<Vec<_>>();
+                        print!("{}", format_table(&["Name"], &rows));
+                    }
+                    Err(e) => eprintln!("error: {e}"),
+                },
+                Some(Ok(MetaCommand::DescribeTable(name))) => match db.describe_table(&name) {
+                    Ok(Some(cols)) => {
+                        let rows = cols
+                            .into_iter()
+                            .map(|(n, t)| vec![n, t])
+                            .collect::<Vec<_>>();
+                        print!("{}", format_table(&["Column", "Type"], &rows));
+                    }
+                    Ok(None) => eprintln!("Did not find any relation named \"{name}\"."),
+                    Err(e) => eprintln!("error: {e}"),
+                },
+                Some(Ok(other)) => println!("meta command not yet wired: {other:?}"),
+                Some(Err(e)) => eprintln!("error: {e}"),
+                None => {}
+            }
+            continue;
+        }
+
+        buffer.push_str(&line);
+        if buffer.trim().ends_with(';') {
+            let sql = buffer.trim().to_string();
+            buffer.clear();
+            let start = Instant::now();
+            match db.execute(&sql) {
+                Ok(out) => {
+                    print_output(&out);
+                    if timing {
+                        println!("Time: {:.3} ms", start.elapsed().as_secs_f64() * 1000.0);
+                    }
+                }
+                Err(err) => eprintln!("error: {err}"),
+            }
+        }
+    }
+
+    ExitCode::OK
+}
+
+fn run_serve(listen: Option<&str>, data_dir: Option<&Path>) -> u8 {
+    let addr = listen.unwrap_or("127.0.0.1:5432");
+    let db = match open_database(data_dir) {
+        Ok(db) => db,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::ERROR;
+        }
+    };
+    let server = match PgServer::bind(addr, db, 100) {
+        Ok(server) => server,
+        Err(err) => {
+            eprintln!("error: failed to bind {addr}: {err}");
+            return ExitCode::ERROR;
+        }
+    };
+    match server.local_addr() {
+        Ok(bound) => println!(
+            "scrudb {} listening on {bound} (pgwire v3)",
+            scrudb::version()
+        ),
+        Err(_) => println!(
+            "scrudb {} listening on {addr} (pgwire v3)",
+            scrudb::version()
+        ),
+    }
+    let shutdown = Arc::new(AtomicBool::new(false));
+    if let Err(err) = server.serve_until(shutdown) {
+        eprintln!("error: server exited with error: {err}");
+        return ExitCode::ERROR;
+    }
+    ExitCode::OK
+}
+
+fn main() -> ProcessExitCode {
+    let command = match parse_args(std::env::args().skip(1)) {
+        Ok(cmd) => cmd,
+        Err(err) => {
+            eprintln!("error: {err}");
+            eprintln!("Run 'scrudb --help' for usage information.");
+            return ProcessExitCode::from(ExitCode::USAGE);
+        }
+    };
+
+    let code = match command {
+        Command::Serve {
+            config: _,
+            listen,
+            data_dir,
+        } => run_serve(listen.as_deref(), data_dir.as_deref()),
+        Command::Repl { data_dir } => run_repl(data_dir.as_deref()),
+        Command::Exec { sql, data_dir } => run_exec(&sql, data_dir.as_deref()),
+        Command::Version => {
+            println!("scrudb {}", scrudb::version());
+            ExitCode::OK
+        }
+        Command::Doctor { data_dir, json } => handle_doctor(&data_dir, json),
+        Command::Help => {
+            print!("{}", help_text());
+            ExitCode::OK
+        }
+    };
+
+    ProcessExitCode::from(code)
 }

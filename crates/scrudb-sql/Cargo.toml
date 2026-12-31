@@ -1,0 +1,13 @@
+[package]
+name = "scrudb-sql"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Zero-copy SQL lexer, AST, and parser for scrudb."
+
+[dependencies]
+scrudb-common = { path = "../scrudb-common" }
+
+[lints]
+workspace = true
