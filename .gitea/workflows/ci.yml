@@ -1,0 +1,208 @@
+name: CI
+
+# Branch-Modell (wie mcp-gate, homelab-orchestrator, scruzzi--website & cachehub):
+#   `dev` ist der Arbeits-Branch (Standard-Branch), `main` ist der Release-Branch.
+#   Pull Request (gegen dev oder main): rustfmt, clippy, cargo test, build, CI-Skript-Tests, BuildKit-Smoke-Test, Conventional Commits.
+#   Push auf dev:   dasselbe, dazu Image mit den Tags `dev` und `sha-<kurz>`. Kein Release.
+#   Push auf main:  dasselbe, dazu Image `main` und `sha-<kurz>`. Enthalten die Commits seit dem letzten Release etwas,
+#                   das einen Release verdient (feat, fix, perf, refactor, Breaking Change), entsteht im selben Lauf
+#                   automatisch ein neuer Tag mit Release und Image `vX.Y.Z`, `X.Y`, `X`, `latest`.
+#   Tag v* von Hand: Release und Image für genau diesen Tag (falls es dazu noch kein Release gibt).
+on:
+  push:
+    branches: [dev, main]
+    tags: ["v*"]
+  pull_request:
+    branches: [dev, main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  RUST_VERSION: "1.101.0"
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_NET_RETRY: "5"
+  # Job-Pods im k3s haben 2 CPU / 2 GiB RAM Limit; 2 Jobs halten Peak-RAM sicher unter 1 GiB.
+  CARGO_BUILD_JOBS: "2"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+
+jobs:
+  lint-and-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+
+      - name: Rust-Toolchain cachen
+        id: tools-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.rustup
+            ~/.cargo/bin
+          key: rust-tools-v1-${{ github.event_name == 'pull_request' && 'pr' || 'push' }}-${{ runner.os }}-${{ env.RUST_VERSION }}
+          restore-keys: |
+            rust-tools-v1-push-${{ runner.os }}-${{ env.RUST_VERSION }}
+
+      - name: Setup Rust
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.cargo/bin:$PATH"
+          if [ "${{ steps.tools-cache.outputs.cache-hit }}" != "true" ] || ! command -v rustc >/dev/null 2>&1; then
+            if ! command -v rustup >/dev/null 2>&1; then
+              curl -fsSL https://sh.rustup.rs | sh -s -- -y --default-toolchain "${RUST_VERSION}" --profile minimal
+            fi
+            rustup toolchain install "${RUST_VERSION}" --profile minimal --component rustfmt,clippy
+            rustup default "${RUST_VERSION}"
+          fi
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          rustc --version
+          cargo --version
+
+      - name: Cargo-Registry & Git-DB cachen
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-reg-v1-${{ github.event_name == 'pull_request' && 'pr' || 'push' }}-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-reg-v1-${{ github.event_name == 'pull_request' && 'pr' || 'push' }}-${{ runner.os }}-
+            cargo-reg-v1-push-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+            cargo-reg-v1-push-${{ runner.os }}-
+
+      - name: Cargo-Abhängigkeiten cachen (target/debug)
+        id: target-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            target/debug
+            target/.rustc_info.json
+          key: cargo-deps-v1-${{ github.event_name == 'pull_request' && 'pr' || 'push' }}-${{ runner.os }}-${{ env.RUST_VERSION }}-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          restore-keys: |
+            cargo-deps-v1-${{ github.event_name == 'pull_request' && 'pr' || 'push' }}-${{ runner.os }}-${{ env.RUST_VERSION }}-
+            cargo-deps-v1-push-${{ runner.os }}-${{ env.RUST_VERSION }}-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+            cargo-deps-v1-push-${{ runner.os }}-${{ env.RUST_VERSION }}-
+
+      - name: CI-Skripte prüfen & testen
+        run: |
+          set -euo pipefail
+          for f in deploy/ci/*.sh; do bash -n "$f"; done
+          bash deploy/ci/next-version_test.sh
+          bash deploy/ci/image-tags_test.sh
+
+      - name: Format, Clippy, Tests & Build
+        run: |
+          set -euo pipefail
+          cargo fmt --all -- --check
+          cargo clippy --all-targets --locked -- -D warnings
+          cargo test --locked
+          cargo build --locked
+
+      - name: Build-Cache bereinigen (nur Abhängigkeiten speichern)
+        if: steps.target-cache.outputs.cache-hit != 'true'
+        run: bash deploy/ci/clean-target-cache.sh target
+
+      - name: Build and smoke-test container
+        env:
+          REGISTRY_USER: ${{ github.repository_owner }}
+          RAW_REGISTRY_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
+        run: |
+          set -euo pipefail
+          IMAGE="git.scruzzi.com/$(printf '%s' "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]' | sed -E 's/-+/-/g')"
+          DOCKER_CONFIG=$(mktemp -d); export DOCKER_CONFIG
+          trap 'rm -rf "$DOCKER_CONFIG"' EXIT
+          docker buildx create --name bk --driver remote tcp://buildkitd.gitea-runner.svc:1234 --use >/dev/null
+          cache_args=()
+          REGISTRY_TOKEN=$(printf '%s' "${RAW_REGISTRY_TOKEN:-}" | tr -d '[:space:]')
+          if [ -n "$REGISTRY_TOKEN" ]; then
+            if printf '%s' "$REGISTRY_TOKEN" | docker login git.scruzzi.com -u "$REGISTRY_USER" --password-stdin >/dev/null 2>&1; then
+              cache_args+=(--cache-from "type=registry,ref=${IMAGE}:buildcache")
+            fi
+          fi
+          cp Dockerfile Dockerfile.ci
+          cat >> Dockerfile.ci <<'EOF'
+
+          FROM alpine:3.21 AS smoke
+          COPY --from=runner /scrudb /scrudb
+          RUN --network=none /scrudb --version | grep -q '^scrudb '
+          EOF
+          docker buildx build --pull --target smoke -f Dockerfile.ci "${cache_args[@]}" .
+
+      - name: Check commit messages
+        if: github.event_name == 'pull_request'
+        run: |
+          set -euo pipefail
+          bad=0
+          while IFS= read -r subject; do
+            if ! [[ "$subject" =~ ^(feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert)(\([a-z0-9._/-]+\))?(!)?:\ [^A-Z].+ ]]; then
+              echo "Invalid conventional commit subject: $subject" >&2
+              bad=1
+            fi
+          done < <(git log --no-merges --format=%s "${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}")
+          exit $bad
+
+  image:
+    runs-on: ubuntu-latest
+    needs: lint-and-test
+    if: github.event_name != 'pull_request'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - name: Bereits veröffentlicht?
+        id: gate
+        if: github.ref_type == 'tag'
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          API: ${{ github.server_url }}/api/v1/repos/${{ github.repository }}
+        run: |
+          if bash deploy/ci/release-exists.sh "${GITHUB_REF_NAME}"; then
+            echo "Zu ${GITHUB_REF_NAME} gibt es schon ein Release, Image wird nicht erneut gebaut."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Bauen und pushen
+        if: steps.gate.outputs.skip != 'true'
+        env:
+          REGISTRY_USER: ${{ github.repository_owner }}
+          RAW_REGISTRY_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
+        run: |
+          REGISTRY_TOKEN=$(printf '%s' "$RAW_REGISTRY_TOKEN" | tr -d '[:space:]')
+          export REGISTRY_TOKEN
+          bash deploy/ci/image.sh push
+
+  release:
+    runs-on: ubuntu-latest
+    needs: image
+    if: github.ref == 'refs/heads/main' || github.ref_type == 'tag'
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - name: Release anlegen
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          API: ${{ github.server_url }}/api/v1/repos/${{ github.repository }}
+        run: |
+          tag=$(bash deploy/ci/release-tag.sh)
+          if [ -z "$tag" ]; then
+            echo "Kein Release nötig: seit dem letzten Tag nur docs, test, ci oder chore."
+            exit 0
+          fi
+          if bash deploy/ci/release-exists.sh "$tag"; then
+            echo "Zu $tag gibt es schon ein Release, nichts zu tun."
+            exit 0
+          fi
+          echo "Neues Release: $tag"
+          bash deploy/ci/create-release.sh "$tag" "${{ github.sha }}"

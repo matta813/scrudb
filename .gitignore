@@ -1,0 +1,8 @@
+/target
+*.swp
+*.bak
+.env
+.env.*
+!.env.example
+sbom.json
+Dockerfile.ci

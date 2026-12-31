@@ -1,0 +1,8 @@
+[package]
+name = "scrudb"
+version = "0.1.0"
+edition = "2024"
+description = "Eigene SQL-Datenbank in Rust."
+license = "MIT"
+
+[dependencies]

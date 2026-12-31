@@ -1,0 +1,7 @@
+target/
+.git/
+.gitea/
+*.log
+.DS_Store
+sbom.json
+Dockerfile.ci
