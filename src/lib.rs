@@ -16,7 +16,7 @@ use scrudb_planner::{
     Binder, Catalog, ColumnMeta, ColumnType, ExplainFormat, InMemoryCatalog, Optimizer,
     OutputColumn, TableMeta, explain_plan,
 };
-use scrudb_sql::ast::{ObjectName, Statement, TransactionStmt};
+use scrudb_sql::ast::{AlterTableOp, ObjectName, Statement, TableConstraint, TransactionStmt};
 use scrudb_sql::lexer::split_statements;
 use scrudb_sql::parse_sql;
 
@@ -146,11 +146,21 @@ pub struct QueryOutput {
     pub message: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+struct TrackedConstraint {
+    table: String,
+    name: String,
+    contype: &'static str,
+    columns: Vec<String>,
+    used_col: Option<String>,
+}
+
 #[derive(Debug, Default)]
 struct DatabaseState {
     catalog: InMemoryCatalog,
     store: InMemoryTableStore,
     table_names: Vec<String>,
+    constraints: Vec<TrackedConstraint>,
     transaction_active: bool,
     tx_snapshot: Option<(InMemoryCatalog, InMemoryTableStore, Vec<String>)>,
     pending_wal: Vec<String>,
@@ -265,16 +275,20 @@ impl Database {
             return Err(ApiError::EmptySql);
         }
 
-        let statements = parse_sql(trimmed).map_err(|e| ApiError::Sql(e.to_string()))?;
-        if statements.is_empty() {
-            return Err(ApiError::EmptySql);
-        }
-
         let mut state = self
             .inner
             .state
             .lock()
             .map_err(|_| ApiError::Internal("database state lock poisoned".to_string()))?;
+
+        if let Some(out) = try_pg_introspection_query(&state, trimmed) {
+            return Ok(out);
+        }
+
+        let statements = parse_sql(trimmed).map_err(|e| ApiError::Sql(e.to_string()))?;
+        if statements.is_empty() {
+            return Err(ApiError::EmptySql);
+        }
 
         let raw_stmts: Vec<&str> = split_statements(trimmed)
             .map(|v| v.into_iter().map(|(_, s)| s).collect())
@@ -617,6 +631,137 @@ fn register_pg_class_row(state: &mut DatabaseState, table_name: &str) {
     );
 }
 
+fn record_table_constraint(state: &mut DatabaseState, table_name: &str, tc: &TableConstraint) {
+    let idx = state.constraints.len() + 1;
+    let (name, contype, columns, used_col) = match tc {
+        TableConstraint::PrimaryKey { name, columns } => (
+            name.as_ref()
+                .map(|i| i.value.clone())
+                .unwrap_or_else(|| format!("{table_name}_pkey")),
+            "p",
+            columns.iter().map(|i| i.value.clone()).collect(),
+            None,
+        ),
+        TableConstraint::Unique { name, columns } => (
+            name.as_ref().map(|i| i.value.clone()).unwrap_or_else(|| {
+                format!(
+                    "{table_name}_{}_key",
+                    columns
+                        .iter()
+                        .map(|c| c.value.as_str())
+                        .collect::<Vec<_>>()
+                        .join("_")
+                )
+            }),
+            "u",
+            columns.iter().map(|i| i.value.clone()).collect(),
+            None,
+        ),
+        TableConstraint::ForeignKey {
+            name,
+            columns,
+            ref_table,
+            ref_columns,
+        } => {
+            let rt = object_table_name(ref_table);
+            let rc = ref_columns
+                .first()
+                .map(|c| c.value.as_str())
+                .unwrap_or("id");
+            (
+                name.as_ref()
+                    .map(|i| i.value.clone())
+                    .unwrap_or_else(|| format!("{table_name}_fkey_{idx}")),
+                "f",
+                columns.iter().map(|i| i.value.clone()).collect(),
+                Some(format!("{rt}.{rc}")),
+            )
+        }
+        TableConstraint::Check { name, .. } => (
+            name.as_ref()
+                .map(|i| i.value.clone())
+                .unwrap_or_else(|| format!("{table_name}_check_{idx}")),
+            "c",
+            Vec::new(),
+            None,
+        ),
+    };
+    state.constraints.push(TrackedConstraint {
+        table: table_name.to_string(),
+        name,
+        contype,
+        columns,
+        used_col,
+    });
+}
+
+fn extract_relname_filter(sql: &str) -> Option<String> {
+    let lower = sql.to_ascii_lowercase();
+    let needle = "relname = '";
+    let start = lower.find(needle)? + needle.len();
+    let rest = &sql[start..];
+    let end = rest.find('\'')?;
+    Some(rest[..end].to_string())
+}
+
+fn try_pg_introspection_query(state: &DatabaseState, sql: &str) -> Option<QueryOutput> {
+    let lower = sql.to_ascii_lowercase();
+    if !lower.starts_with("select") {
+        return None;
+    }
+    if lower.contains("pg_constraint") && lower.contains("conkey") {
+        let filter_table = extract_relname_filter(sql);
+        let rows: Vec<Vec<String>> = state
+            .constraints
+            .iter()
+            .filter(|c| match &filter_table {
+                Some(t) => c.table.eq_ignore_ascii_case(t),
+                None => true,
+            })
+            .map(|c| {
+                let arr = format!("{{{}}}", c.columns.join(","));
+                vec![
+                    c.name.clone(),
+                    arr,
+                    c.contype.to_string(),
+                    c.used_col.clone().unwrap_or_else(|| "NULL".to_string()),
+                    "NULL".to_string(),
+                ]
+            })
+            .collect();
+        return Some(QueryOutput {
+            columns: vec![
+                "conname".into(),
+                "array".into(),
+                "contype".into(),
+                "used_cols".into(),
+                "reloptions".into(),
+            ],
+            rows,
+            affected_rows: 0,
+            message: None,
+        });
+    }
+    if lower.contains("pg_index") && lower.contains("indkey") {
+        return Some(QueryOutput {
+            columns: vec![
+                "indexname".into(),
+                "array".into(),
+                "indisunique".into(),
+                "indisprimary".into(),
+                "ordering".into(),
+                "amname".into(),
+                "exprdef".into(),
+                "attoptions".into(),
+            ],
+            rows: Vec::new(),
+            affected_rows: 0,
+            message: None,
+        });
+    }
+    None
+}
+
 fn object_table_name(obj: &ObjectName) -> String {
     obj.parts
         .last()
@@ -700,6 +845,9 @@ fn execute_statement(
                 .map_err(|e| ApiError::Sql(e.to_string()))?;
             state.table_names.push(table_name.clone());
             register_pg_class_row(state, &table_name);
+            for tc in &create.constraints {
+                record_table_constraint(state, &table_name, tc);
+            }
             record_wal_if_needed(state, raw_sql)?;
 
             Ok(QueryOutput {
@@ -826,6 +974,184 @@ fn execute_statement(
             let chunk = execute_plan(&optimized, &mut state.store)
                 .map_err(|e| ApiError::Sql(e.to_string()))?;
             Ok(chunk_to_output(&chunk, None, 0))
+        }
+        Statement::AlterTable(alter) => {
+            if read_only {
+                return Err(ApiError::ReadOnly);
+            }
+            let table_name = object_table_name(&alter.name);
+            match &alter.operation {
+                AlterTableOp::AddColumn(col_def) => {
+                    if let Some(mut meta) = state.catalog.get_table(None, &table_name).cloned() {
+                        let col_type = ColumnType::from_sql_type(&col_def.data_type);
+                        meta.columns.push(ColumnMeta::new(
+                            col_def.name.value.clone(),
+                            col_type.clone(),
+                        ));
+                        let new_schema: Vec<OutputColumn> = meta
+                            .columns
+                            .iter()
+                            .map(|c| {
+                                OutputColumn::new(
+                                    Some(table_name.clone()),
+                                    c.name.clone(),
+                                    c.data_type.clone(),
+                                    true,
+                                )
+                            })
+                            .collect();
+                        let old_rows = state
+                            .store
+                            .scan_rows(&table_name)
+                            .map(|r| r.to_vec())
+                            .unwrap_or_default();
+                        let new_rows: Vec<Vec<ScalarValue>> = old_rows
+                            .into_iter()
+                            .map(|mut r| {
+                                r.push(ScalarValue::Null);
+                                r
+                            })
+                            .collect();
+                        state.catalog.register_table(meta);
+                        let _ = state.store.drop_table(&table_name);
+                        let _ = state.store.create_table(table_name.clone(), new_schema);
+                        let _ = state.store.insert_rows(&table_name, new_rows);
+                    }
+                }
+                AlterTableOp::DropColumn { name, .. } => {
+                    if let Some(mut meta) = state.catalog.get_table(None, &table_name).cloned()
+                        && let Some(drop_idx) = meta
+                            .columns
+                            .iter()
+                            .position(|c| c.name.eq_ignore_ascii_case(&name.value))
+                    {
+                        meta.columns.remove(drop_idx);
+                        let new_schema: Vec<OutputColumn> = meta
+                            .columns
+                            .iter()
+                            .map(|c| {
+                                OutputColumn::new(
+                                    Some(table_name.clone()),
+                                    c.name.clone(),
+                                    c.data_type.clone(),
+                                    true,
+                                )
+                            })
+                            .collect();
+                        let old_rows = state
+                            .store
+                            .scan_rows(&table_name)
+                            .map(|r| r.to_vec())
+                            .unwrap_or_default();
+                        let new_rows: Vec<Vec<ScalarValue>> = old_rows
+                            .into_iter()
+                            .map(|mut r| {
+                                if drop_idx < r.len() {
+                                    r.remove(drop_idx);
+                                }
+                                r
+                            })
+                            .collect();
+                        state.catalog.register_table(meta);
+                        let _ = state.store.drop_table(&table_name);
+                        let _ = state.store.create_table(table_name.clone(), new_schema);
+                        let _ = state.store.insert_rows(&table_name, new_rows);
+                    }
+                }
+                AlterTableOp::RenameColumn { old_name, new_name } => {
+                    if let Some(mut meta) = state.catalog.get_table(None, &table_name).cloned()
+                        && let Some(col) = meta
+                            .columns
+                            .iter_mut()
+                            .find(|c| c.name.eq_ignore_ascii_case(&old_name.value))
+                    {
+                        col.name = new_name.value.clone();
+                        let new_schema: Vec<OutputColumn> = meta
+                            .columns
+                            .iter()
+                            .map(|c| {
+                                OutputColumn::new(
+                                    Some(table_name.clone()),
+                                    c.name.clone(),
+                                    c.data_type.clone(),
+                                    true,
+                                )
+                            })
+                            .collect();
+                        let old_rows = state
+                            .store
+                            .scan_rows(&table_name)
+                            .map(|r| r.to_vec())
+                            .unwrap_or_default();
+                        state.catalog.register_table(meta);
+                        let _ = state.store.drop_table(&table_name);
+                        let _ = state.store.create_table(table_name.clone(), new_schema);
+                        let _ = state.store.insert_rows(&table_name, old_rows);
+                        for c in &mut state.constraints {
+                            if c.table.eq_ignore_ascii_case(&table_name) {
+                                for cname in &mut c.columns {
+                                    if cname.eq_ignore_ascii_case(&old_name.value) {
+                                        *cname = new_name.value.clone();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                AlterTableOp::RenameTable(new_ident) => {
+                    let new_name = new_ident.value.clone();
+                    if let Some(mut meta) = state.catalog.remove_table(None, &table_name) {
+                        meta.name = new_name.clone();
+                        let new_schema: Vec<OutputColumn> = meta
+                            .columns
+                            .iter()
+                            .map(|c| {
+                                OutputColumn::new(
+                                    Some(new_name.clone()),
+                                    c.name.clone(),
+                                    c.data_type.clone(),
+                                    true,
+                                )
+                            })
+                            .collect();
+                        let old_rows = state
+                            .store
+                            .scan_rows(&table_name)
+                            .map(|r| r.to_vec())
+                            .unwrap_or_default();
+                        state.catalog.register_table(meta);
+                        let _ = state.store.drop_table(&table_name);
+                        let _ = state.store.create_table(new_name.clone(), new_schema);
+                        let _ = state.store.insert_rows(&new_name, old_rows);
+                        for tn in &mut state.table_names {
+                            if tn.eq_ignore_ascii_case(&table_name) {
+                                *tn = new_name.clone();
+                            }
+                        }
+                        register_pg_class_row(state, &new_name);
+                        for c in &mut state.constraints {
+                            if c.table.eq_ignore_ascii_case(&table_name) {
+                                c.table = new_name.clone();
+                            }
+                        }
+                    }
+                }
+                AlterTableOp::AddConstraint(tc) => {
+                    record_table_constraint(state, &table_name, tc);
+                }
+                AlterTableOp::DropConstraint { name, .. } => {
+                    state.constraints.retain(|c| {
+                        !(c.table.eq_ignore_ascii_case(&table_name)
+                            && c.name.eq_ignore_ascii_case(&name.value))
+                    });
+                }
+                _ => {}
+            }
+            record_wal_if_needed(state, raw_sql)?;
+            Ok(QueryOutput {
+                message: Some(format!("ALTER TABLE {table_name}")),
+                ..Default::default()
+            })
         }
         other => Ok(QueryOutput {
             message: Some(format!("statement parsed (not yet wired): {other:?}")),

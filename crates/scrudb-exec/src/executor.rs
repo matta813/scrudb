@@ -52,8 +52,9 @@ pub fn execute_plan_with_budget(
                 .ok_or_else(|| DbError::undefined_table(format!("table '{table}' does not exist")))?
                 .to_vec();
 
+            let base_id = store.table_row_count(table).unwrap_or(0) as i64;
             let mut inserted_rows = Vec::new();
-            for src_row in src.to_rows() {
+            for (row_offset, src_row) in src.to_rows().into_iter().enumerate() {
                 let mut full_row = vec![ScalarValue::Null; table_schema.len()];
                 if columns.is_empty() {
                     for (i, val) in src_row.into_iter().enumerate() {
@@ -76,6 +77,14 @@ pub fn execute_plan_with_budget(
                         }
                     }
                 }
+                // Auto-populate integer `id` column when omitted / NULL (GENERATED IDENTITY).
+                if let Some(id_idx) = table_schema.iter().position(|c| {
+                    c.name.eq_ignore_ascii_case("id")
+                        && matches!(c.data_type, ColumnType::Int | ColumnType::BigInt)
+                }) && matches!(full_row[id_idx], ScalarValue::Null)
+                {
+                    full_row[id_idx] = ScalarValue::Int64(base_id + row_offset as i64 + 1);
+                }
                 inserted_rows.push(full_row);
             }
 
@@ -83,7 +92,22 @@ pub fn execute_plan_with_budget(
             let out_chunk = if returning.is_empty() {
                 DataChunk::empty(returning)
             } else {
-                DataChunk::from_rows(&table_schema, &inserted_rows)?
+                let projected_rows: Vec<Vec<ScalarValue>> = inserted_rows
+                    .iter()
+                    .map(|row| {
+                        returning
+                            .iter()
+                            .map(|rc| {
+                                table_schema
+                                    .iter()
+                                    .position(|tc| tc.name.eq_ignore_ascii_case(&rc.name))
+                                    .and_then(|idx| row.get(idx).cloned())
+                                    .unwrap_or(ScalarValue::Null)
+                            })
+                            .collect()
+                    })
+                    .collect();
+                DataChunk::from_rows(returning, &projected_rows)?
             };
 
             let mut stats = OperatorStats::new("InsertExec");

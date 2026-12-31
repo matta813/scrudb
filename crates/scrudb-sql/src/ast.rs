@@ -50,6 +50,15 @@ pub enum Statement {
     CreateTable(CreateTableStmt),
     /// A `DROP TABLE` statement.
     DropTable(DropTableStmt),
+    /// A `DROP INDEX` / `DROP VIEW` / `DROP TYPE` statement.
+    DropObject {
+        /// Object kind (`INDEX`, `VIEW`, `TYPE`, `SCHEMA`).
+        kind: String,
+        /// Whether `IF EXISTS` was specified.
+        if_exists: bool,
+        /// Target object names.
+        names: Vec<ObjectName>,
+    },
     /// An `ALTER TABLE` statement.
     AlterTable(AlterTableStmt),
     /// A `TRUNCATE [TABLE]` statement.
@@ -615,6 +624,20 @@ pub enum AlterTableOp {
     },
     /// `ADD <table_constraint>`
     AddConstraint(TableConstraint),
+    /// `DROP CONSTRAINT [IF EXISTS] <name> [CASCADE|RESTRICT]`
+    DropConstraint {
+        /// Constraint name.
+        name: Ident,
+        /// Whether `IF EXISTS` was specified.
+        if_exists: bool,
+    },
+    /// `ALTER [COLUMN] <name> <action>`
+    AlterColumn {
+        /// Column name.
+        name: Ident,
+        /// Raw action description (e.g. `DROP NOT NULL`, `SET NOT NULL`, `TYPE ...`).
+        action: String,
+    },
 }
 
 /// A `TRUNCATE [TABLE]` statement.

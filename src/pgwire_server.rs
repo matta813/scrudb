@@ -4,6 +4,7 @@
 //! speaks PostgreSQL protocol version 3.0 using [`scrudb_protocol::pgwire`] and
 //! enforces concurrency limits with [`scrudb_protocol::conn::ConnectionManager`].
 
+use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
@@ -221,12 +222,48 @@ pub fn handle_connection(mut stream: TcpStream, db: Database, conn_mgr: Arc<Conn
         }
     }
 
+    let mut statements: HashMap<String, String> = HashMap::new();
+    let mut portals: HashMap<String, String> = HashMap::new();
+    let mut cursors: HashMap<String, (QueryOutput, usize)> = HashMap::new();
+
     while let Ok(Some(msg)) = read_frontend_message(&mut stream) {
         conn_mgr.touch(conn.id());
 
         match msg {
             FrontendMessage::Query(sql) => {
-                if handle_simple_query(&mut stream, &db, &sql).is_err() {
+                if handle_cursor_or_simple(&mut stream, &db, &mut cursors, &sql, true).is_err() {
+                    break;
+                }
+            }
+            FrontendMessage::Parse {
+                statement, query, ..
+            } => {
+                statements.insert(statement, query);
+                if send_backend(&mut stream, &BackendMessage::ParseComplete).is_err() {
+                    break;
+                }
+            }
+            FrontendMessage::Bind {
+                portal,
+                statement,
+                params,
+                ..
+            } => {
+                let raw = statements.get(&statement).cloned().unwrap_or_default();
+                let bound = substitute_params(&raw, &params);
+                portals.insert(portal, bound);
+                if send_backend(&mut stream, &BackendMessage::BindComplete).is_err() {
+                    break;
+                }
+            }
+            FrontendMessage::Describe { .. } => {
+                if send_backend(&mut stream, &BackendMessage::NoData).is_err() {
+                    break;
+                }
+            }
+            FrontendMessage::Execute { portal, .. } => {
+                let sql = portals.get(&portal).cloned().unwrap_or_default();
+                if handle_cursor_or_simple(&mut stream, &db, &mut cursors, &sql, false).is_err() {
                     break;
                 }
             }
@@ -263,30 +300,171 @@ fn find_param<'a>(params: &'a [(String, String)], key: &str) -> Option<&'a str> 
         .map(|(_, v)| v.as_str())
 }
 
-fn handle_simple_query(stream: &mut TcpStream, db: &Database, sql: &str) -> io::Result<()> {
+fn substitute_params(sql: &str, params: &[Option<Vec<u8>>]) -> String {
+    let mut out = sql.to_string();
+    for (i, p) in params.iter().enumerate().rev() {
+        let placeholder = format!("${}", i + 1);
+        let replacement = match p {
+            None => "NULL".to_string(),
+            Some(bytes) => {
+                let s = String::from_utf8_lossy(bytes);
+                if s.parse::<i64>().is_ok()
+                    || s.parse::<f64>().is_ok()
+                    || s.eq_ignore_ascii_case("true")
+                    || s.eq_ignore_ascii_case("false")
+                {
+                    s.into_owned()
+                } else {
+                    format!("'{}'", s.replace('\'', "''"))
+                }
+            }
+        };
+        out = out.replace(&placeholder, &replacement);
+    }
+    out
+}
+
+fn handle_cursor_or_simple(
+    stream: &mut TcpStream,
+    db: &Database,
+    cursors: &mut HashMap<String, (QueryOutput, usize)>,
+    sql: &str,
+    send_ready: bool,
+) -> io::Result<()> {
+    let trimmed = sql.trim().trim_end_matches(';').trim();
+    let upper = trimmed.to_ascii_uppercase();
+
+    if upper.starts_with("DECLARE ")
+        && let Some(for_idx) = upper.find(" CURSOR FOR ")
+    {
+        let name_part = trimmed["DECLARE ".len()..].trim();
+        let cursor_name = name_part
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .trim_matches('"')
+            .to_string();
+        let inner_sql = trimmed[for_idx + " CURSOR FOR ".len()..].trim();
+        match db.execute(inner_sql) {
+            Ok(out) => {
+                cursors.insert(cursor_name, (out, 0));
+                send_backend(
+                    stream,
+                    &BackendMessage::CommandComplete("DECLARE CURSOR".to_string()),
+                )?;
+            }
+            Err(err) => {
+                send_backend(
+                    stream,
+                    &BackendMessage::ErrorResponse(api_error_to_wire(&err)),
+                )?;
+            }
+        }
+        return if send_ready {
+            send_backend(stream, &BackendMessage::ReadyForQuery(TxStatus::Idle))
+        } else {
+            Ok(())
+        };
+    }
+
+    if upper.starts_with("FETCH ") {
+        let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+        let cursor_name = tokens.last().copied().unwrap_or("").trim_matches('"');
+        let count: usize = tokens
+            .iter()
+            .find_map(|t| t.parse::<usize>().ok())
+            .unwrap_or(1);
+        if let Some((out, pos)) = cursors.get_mut(cursor_name) {
+            let end = (*pos + count).min(out.rows.len());
+            let slice = out.rows[*pos..end].to_vec();
+            let fetched = slice.len();
+            *pos = end;
+            send_rows(stream, &out.columns, &slice)?;
+            send_backend(
+                stream,
+                &BackendMessage::CommandComplete(format!("FETCH {fetched}")),
+            )?;
+        } else {
+            let err = ErrorResponse::new(
+                SqlState::new("34000"),
+                format!("cursor `{cursor_name}` does not exist"),
+            );
+            send_backend(stream, &BackendMessage::ErrorResponse(err))?;
+        }
+        return if send_ready {
+            send_backend(stream, &BackendMessage::ReadyForQuery(TxStatus::Idle))
+        } else {
+            Ok(())
+        };
+    }
+
+    if upper.starts_with("CLOSE ") {
+        let cursor_name = trimmed["CLOSE ".len()..].trim().trim_matches('"');
+        cursors.remove(cursor_name);
+        send_backend(
+            stream,
+            &BackendMessage::CommandComplete("CLOSE CURSOR".to_string()),
+        )?;
+        return if send_ready {
+            send_backend(stream, &BackendMessage::ReadyForQuery(TxStatus::Idle))
+        } else {
+            Ok(())
+        };
+    }
+
+    handle_simple_query_mode(stream, db, sql, send_ready)
+}
+
+fn send_rows(stream: &mut TcpStream, columns: &[String], rows: &[Vec<String>]) -> io::Result<()> {
+    if !columns.is_empty() {
+        let fields: Vec<FieldDescription> = columns
+            .iter()
+            .map(|name| {
+                let oid = if name == "array" || name == "ordering" {
+                    1009 // PostgreSQL `text[]` OID so psycopg3 decodes `{a,b}` arrays cleanly.
+                } else {
+                    PG_OID_TEXT
+                };
+                FieldDescription::text(name.clone(), oid)
+            })
+            .collect();
+        send_backend(stream, &BackendMessage::RowDescription(fields))?;
+        for row in rows {
+            let values = row
+                .iter()
+                .map(|cell| {
+                    if cell == "NULL" {
+                        None
+                    } else {
+                        Some(cell.as_bytes().to_vec())
+                    }
+                })
+                .collect();
+            send_backend(stream, &BackendMessage::DataRow(values))?;
+        }
+    }
+    Ok(())
+}
+
+fn handle_simple_query_mode(
+    stream: &mut TcpStream,
+    db: &Database,
+    sql: &str,
+    send_ready: bool,
+) -> io::Result<()> {
     let trimmed = sql.trim();
     if trimmed.is_empty() {
         send_backend(stream, &BackendMessage::EmptyQueryResponse)?;
-        return send_backend(stream, &BackendMessage::ReadyForQuery(TxStatus::Idle));
+        return if send_ready {
+            send_backend(stream, &BackendMessage::ReadyForQuery(TxStatus::Idle))
+        } else {
+            Ok(())
+        };
     }
 
     match db.execute(trimmed) {
         Ok(out) => {
-            if !out.columns.is_empty() {
-                let fields: Vec<FieldDescription> = out
-                    .columns
-                    .iter()
-                    .map(|name| FieldDescription::text(name.clone(), PG_OID_TEXT))
-                    .collect();
-                send_backend(stream, &BackendMessage::RowDescription(fields))?;
-                for row in &out.rows {
-                    let values = row
-                        .iter()
-                        .map(|cell| Some(cell.as_bytes().to_vec()))
-                        .collect();
-                    send_backend(stream, &BackendMessage::DataRow(values))?;
-                }
-            }
+            send_rows(stream, &out.columns, &out.rows)?;
             let tag = command_complete_tag(trimmed, &out);
             send_backend(stream, &BackendMessage::CommandComplete(tag))?;
         }
@@ -296,7 +474,11 @@ fn handle_simple_query(stream: &mut TcpStream, db: &Database, sql: &str) -> io::
         }
     }
 
-    send_backend(stream, &BackendMessage::ReadyForQuery(TxStatus::Idle))
+    if send_ready {
+        send_backend(stream, &BackendMessage::ReadyForQuery(TxStatus::Idle))
+    } else {
+        Ok(())
+    }
 }
 
 fn command_complete_tag(sql: &str, out: &QueryOutput) -> String {

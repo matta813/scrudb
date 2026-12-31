@@ -1420,35 +1420,55 @@ impl<'a> Binder<'a> {
         if items.is_empty() {
             return Ok(Vec::new());
         }
-        let mut out = Vec::new();
-        for (idx, item) in items.iter().enumerate() {
-            match item {
-                SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard { .. } => {
-                    for c in &table.columns {
+        let mut scope = Scope::default();
+        let cols: Vec<OutputColumn> = table
+            .columns
+            .iter()
+            .map(|c| {
+                OutputColumn::new(
+                    Some(table.name.clone()),
+                    c.name.clone(),
+                    c.data_type.clone(),
+                    c.nullable,
+                )
+            })
+            .collect();
+        scope.push_relation(table.name.clone(), cols);
+        self.scopes.push(scope);
+
+        let result = (|| {
+            let mut out = Vec::new();
+            for (idx, item) in items.iter().enumerate() {
+                match item {
+                    SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard { .. } => {
+                        for c in &table.columns {
+                            out.push(OutputColumn::new(
+                                Some(table.name.clone()),
+                                c.name.clone(),
+                                c.data_type.clone(),
+                                c.nullable,
+                            ));
+                        }
+                    }
+                    SelectItem::Expr { expr, alias, .. } => {
+                        let bound = self.bind_expr(expr)?;
+                        let name = alias
+                            .as_ref()
+                            .map(|a| a.value.clone())
+                            .unwrap_or_else(|| default_expr_name(&bound, idx));
                         out.push(OutputColumn::new(
-                            Some(table.name.clone()),
-                            c.name.clone(),
-                            c.data_type.clone(),
-                            c.nullable,
+                            Option::<String>::None,
+                            name,
+                            bound.data_type(),
+                            true,
                         ));
                     }
                 }
-                SelectItem::Expr { expr, alias, .. } => {
-                    let bound = self.bind_expr(expr)?;
-                    let name = alias
-                        .as_ref()
-                        .map(|a| a.value.clone())
-                        .unwrap_or_else(|| default_expr_name(&bound, idx));
-                    out.push(OutputColumn::new(
-                        Option::<String>::None,
-                        name,
-                        bound.data_type(),
-                        true,
-                    ));
-                }
             }
-        }
-        Ok(out)
+            Ok(out)
+        })();
+        self.scopes.pop();
+        result
     }
 
     fn resolve_identifier(&self, name: &str, span: Span) -> Result<BoundExpr> {

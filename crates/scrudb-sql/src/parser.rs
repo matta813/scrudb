@@ -1240,6 +1240,10 @@ impl<'a> Parser<'a> {
 
         loop {
             match self.peek() {
+                TokenKind::Constraint => {
+                    self.advance();
+                    let _ = self.parse_ident()?;
+                }
                 TokenKind::Primary => {
                     self.advance();
                     self.expect(TokenKind::Key)?;
@@ -1369,6 +1373,60 @@ impl<'a> Parser<'a> {
                 } else {
                     Vec::new()
                 };
+                // Consume optional FK referential actions and deferrability clauses.
+                loop {
+                    if self.peek() == TokenKind::On {
+                        self.advance();
+                        if matches!(self.peek(), TokenKind::Delete | TokenKind::Update) {
+                            self.advance();
+                            if self.eat(TokenKind::Cascade).is_some()
+                                || self.eat(TokenKind::Restrict).is_some()
+                            {
+                                continue;
+                            }
+                            if self.eat(TokenKind::Set).is_some() {
+                                if self.eat(TokenKind::Null).is_none() {
+                                    self.eat(TokenKind::Default);
+                                }
+                                continue;
+                            }
+                            if self.peek_lexeme().eq_ignore_ascii_case("NO") {
+                                self.advance();
+                                if self.peek_lexeme().eq_ignore_ascii_case("ACTION") {
+                                    self.advance();
+                                }
+                                continue;
+                            }
+                        }
+                        break;
+                    }
+                    if self.peek() == TokenKind::Not {
+                        self.advance();
+                        if self.peek_lexeme().eq_ignore_ascii_case("DEFERRABLE") {
+                            self.advance();
+                            continue;
+                        }
+                        if self.peek_lexeme().eq_ignore_ascii_case("VALID") {
+                            self.advance();
+                            continue;
+                        }
+                        break;
+                    }
+                    if self.peek_lexeme().eq_ignore_ascii_case("DEFERRABLE") {
+                        self.advance();
+                        continue;
+                    }
+                    if self.peek_lexeme().eq_ignore_ascii_case("INITIALLY") {
+                        self.advance();
+                        if self.peek_lexeme().eq_ignore_ascii_case("DEFERRED")
+                            || self.peek_lexeme().eq_ignore_ascii_case("IMMEDIATE")
+                        {
+                            self.advance();
+                        }
+                        continue;
+                    }
+                    break;
+                }
                 Ok(TableConstraint::ForeignKey {
                     name,
                     columns,
@@ -1470,8 +1528,28 @@ impl<'a> Parser<'a> {
             None
         };
         self.expect(TokenKind::LParen)?;
-        let columns = self.parse_comma_list(Self::parse_expr)?;
+        let columns = self.parse_comma_list(|p| {
+            let expr = p.parse_expr()?;
+            // Optional PostgreSQL operator class (e.g. varchar_pattern_ops, gin_trgm_ops).
+            if matches!(p.peek(), TokenKind::Ident) {
+                p.advance();
+            }
+            if matches!(p.peek(), TokenKind::Asc | TokenKind::Desc) {
+                p.advance();
+            }
+            if p.eat(TokenKind::Nulls).is_some() {
+                let _ = p.eat(TokenKind::First).or_else(|| p.eat(TokenKind::Last));
+            }
+            Ok(expr)
+        })?;
         self.expect(TokenKind::RParen)?;
+        // Optional INCLUDE (col1, col2, ...) clause.
+        if self.peek_lexeme().eq_ignore_ascii_case("INCLUDE") {
+            self.advance();
+            self.expect(TokenKind::LParen)?;
+            let _ = self.parse_comma_list(Self::parse_ident)?;
+            self.expect(TokenKind::RParen)?;
+        }
         let predicate = if self.eat(TokenKind::Where).is_some() {
             Some(self.parse_expr()?)
         } else {
@@ -1530,7 +1608,21 @@ impl<'a> Parser<'a> {
 
     fn parse_drop(&mut self) -> Result<Statement, SqlSyntaxError> {
         let start = self.expect(TokenKind::Drop)?.span;
-        self.expect(TokenKind::Table)?;
+        let is_table = self.eat(TokenKind::Table).is_some();
+        let kind = if is_table {
+            "TABLE".to_string()
+        } else if self.eat(TokenKind::Index).is_some() {
+            let _ = self.eat(TokenKind::Concurrently);
+            "INDEX".to_string()
+        } else if self.eat(TokenKind::View).is_some() {
+            "VIEW".to_string()
+        } else if self.eat(TokenKind::Type).is_some() {
+            "TYPE".to_string()
+        } else if self.eat(TokenKind::Schema).is_some() {
+            "SCHEMA".to_string()
+        } else {
+            return Err(self.err_unexpected(&["TABLE", "INDEX", "VIEW", "TYPE", "SCHEMA"]));
+        };
         let if_exists = self.parse_if_exists()?;
         let names = self.parse_comma_list(Self::parse_object_name)?;
         let cascade = if self.eat(TokenKind::Cascade).is_some() {
@@ -1544,12 +1636,20 @@ impl<'a> Parser<'a> {
             .get(self.pos.saturating_sub(1))
             .map(|t| t.span)
             .unwrap_or(start);
-        Ok(Statement::DropTable(DropTableStmt {
-            if_exists,
-            names,
-            cascade,
-            span: start.merge(end),
-        }))
+        if is_table {
+            Ok(Statement::DropTable(DropTableStmt {
+                if_exists,
+                names,
+                cascade,
+                span: start.merge(end),
+            }))
+        } else {
+            Ok(Statement::DropObject {
+                kind,
+                if_exists,
+                names,
+            })
+        }
     }
 
     fn parse_alter(&mut self) -> Result<Statement, SqlSyntaxError> {
@@ -1569,19 +1669,44 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Drop => {
                 self.advance();
-                self.eat(TokenKind::Column);
-                let if_exists = self.parse_if_exists()?;
-                let col_name = self.parse_ident()?;
-                let cascade = if self.eat(TokenKind::Cascade).is_some() {
-                    true
+                if self.eat(TokenKind::Constraint).is_some() {
+                    let if_exists = self.parse_if_exists()?;
+                    let con_name = self.parse_ident()?;
+                    if self.eat(TokenKind::Cascade).is_none() {
+                        self.eat(TokenKind::Restrict);
+                    }
+                    AlterTableOp::DropConstraint {
+                        name: con_name,
+                        if_exists,
+                    }
                 } else {
-                    self.eat(TokenKind::Restrict);
-                    false
-                };
-                AlterTableOp::DropColumn {
+                    self.eat(TokenKind::Column);
+                    let if_exists = self.parse_if_exists()?;
+                    let col_name = self.parse_ident()?;
+                    let cascade = if self.eat(TokenKind::Cascade).is_some() {
+                        true
+                    } else {
+                        self.eat(TokenKind::Restrict);
+                        false
+                    };
+                    AlterTableOp::DropColumn {
+                        name: col_name,
+                        if_exists,
+                        cascade,
+                    }
+                }
+            }
+            TokenKind::Alter => {
+                self.advance();
+                self.eat(TokenKind::Column);
+                let col_name = self.parse_ident()?;
+                let mut parts = Vec::new();
+                while !matches!(self.peek(), TokenKind::Semicolon | TokenKind::Eof) {
+                    parts.push(self.advance().lexeme.to_string());
+                }
+                AlterTableOp::AlterColumn {
                     name: col_name,
-                    if_exists,
-                    cascade,
+                    action: parts.join(" "),
                 }
             }
             TokenKind::Rename => {
@@ -1596,7 +1721,7 @@ impl<'a> Parser<'a> {
                     AlterTableOp::RenameColumn { old_name, new_name }
                 }
             }
-            _ => return Err(self.err_unexpected(&["ADD", "DROP", "RENAME"])),
+            _ => return Err(self.err_unexpected(&["ADD", "DROP", "ALTER", "RENAME"])),
         };
 
         let end = self
@@ -1770,6 +1895,29 @@ impl<'a> Parser<'a> {
 
     fn parse_set(&mut self) -> Result<SetStmt, SqlSyntaxError> {
         let start = self.expect(TokenKind::Set)?.span;
+        if self.peek_lexeme().eq_ignore_ascii_case("CONSTRAINTS") {
+            let con_kw = self.advance();
+            let mut parts = Vec::new();
+            while !matches!(self.peek(), TokenKind::Semicolon | TokenKind::Eof) {
+                parts.push(self.advance().lexeme.to_string());
+            }
+            let end = self
+                .tokens
+                .get(self.pos.saturating_sub(1))
+                .map(|t| t.span)
+                .unwrap_or(con_kw.span);
+            return Ok(SetStmt {
+                name: ObjectName {
+                    parts: vec![Ident::new("CONSTRAINTS", false, con_kw.span)],
+                    span: con_kw.span,
+                },
+                value: Some(Expr::Literal {
+                    value: LiteralValue::String(parts.join(" ")),
+                    span: start.merge(end),
+                }),
+                span: start.merge(end),
+            });
+        }
         let name = self.parse_object_name()?;
         if self.eat(TokenKind::Eq).is_none() {
             self.expect(TokenKind::To)?;
