@@ -554,6 +554,13 @@ pub fn default_resolve_function(name: &str, arg_types: &[ColumnType]) -> Option<
         }
         "NOW" | "CURRENT_TIMESTAMP" if arg_types.is_empty() => Some(ColumnType::Timestamp),
         "CURRENT_DATE" if arg_types.is_empty() => Some(ColumnType::Date),
+        "SET_CONFIG" if arg_types.len() == 3 => Some(ColumnType::Text),
+        "CURRENT_SETTING" if (1..=2).contains(&arg_types.len()) => Some(ColumnType::Text),
+        "VERSION" | "CURRENT_DATABASE" | "CURRENT_SCHEMA" if arg_types.is_empty() => {
+            Some(ColumnType::Text)
+        }
+        "PG_BACKEND_PID" if arg_types.is_empty() => Some(ColumnType::Int),
+        "PG_TABLE_IS_VISIBLE" if arg_types.len() == 1 => Some(ColumnType::Boolean),
         "ROW_NUMBER" | "RANK" | "DENSE_RANK" | "NTILE" => Some(ColumnType::BigInt),
         "LAG" | "LEAD" | "FIRST_VALUE" | "LAST_VALUE" if !arg_types.is_empty() => {
             Some(arg_types[0].clone())

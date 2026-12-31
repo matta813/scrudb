@@ -601,6 +601,15 @@ fn eval_scalar_function(name: &str, args: &[ScalarValue]) -> Result<ScalarValue>
             Some(ScalarValue::Null) | None => Ok(ScalarValue::Null),
             Some(v) => Ok(ScalarValue::Text(v.to_display_string().to_lowercase())),
         },
+        "SET_CONFIG" => Ok(args.get(1).cloned().unwrap_or(ScalarValue::Null)),
+        "CURRENT_SETTING" => Ok(ScalarValue::Text("UTC".to_string())),
+        "VERSION" => Ok(ScalarValue::Text(
+            "PostgreSQL 16.0 (scrudb 0.1.0)".to_string(),
+        )),
+        "CURRENT_DATABASE" => Ok(ScalarValue::Text("scrudb".to_string())),
+        "CURRENT_SCHEMA" => Ok(ScalarValue::Text("public".to_string())),
+        "PG_BACKEND_PID" => Ok(ScalarValue::Int64(1)),
+        "PG_TABLE_IS_VISIBLE" => Ok(ScalarValue::Bool(true)),
         "UPPER" => match args.first() {
             Some(ScalarValue::Null) | None => Ok(ScalarValue::Null),
             Some(v) => Ok(ScalarValue::Text(v.to_display_string().to_uppercase())),
