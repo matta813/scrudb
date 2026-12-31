@@ -16,7 +16,7 @@ members = [
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-repository = "https://git.scruzzi.com/homelab/scrudb"
+repository = "https://github.com/matta813/scrudb"
 
 [workspace.lints.rust]
 unsafe_code = "warn"
