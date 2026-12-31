@@ -9,6 +9,7 @@ RUN apk add --no-cache musl-dev ca-certificates
 
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
+COPY crates ./crates
 RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,id=cargo-git,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,id=cargo-target-scrudb-${TARGETARCH},target=/app/target,sharing=locked \

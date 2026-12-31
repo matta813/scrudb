@@ -5,3 +5,71 @@ version = 4
 [[package]]
 name = "scrudb"
 version = "0.1.0"
+dependencies = [
+ "scrudb-common",
+ "scrudb-exec",
+ "scrudb-index",
+ "scrudb-planner",
+ "scrudb-protocol",
+ "scrudb-server",
+ "scrudb-sql",
+ "scrudb-storage",
+]
+
+[[package]]
+name = "scrudb-common"
+version = "0.1.0"
+
+[[package]]
+name = "scrudb-exec"
+version = "0.1.0"
+dependencies = [
+ "scrudb-common",
+ "scrudb-planner",
+ "scrudb-storage",
+]
+
+[[package]]
+name = "scrudb-index"
+version = "0.1.0"
+dependencies = [
+ "scrudb-common",
+ "scrudb-storage",
+]
+
+[[package]]
+name = "scrudb-planner"
+version = "0.1.0"
+dependencies = [
+ "scrudb-common",
+ "scrudb-sql",
+]
+
+[[package]]
+name = "scrudb-protocol"
+version = "0.1.0"
+dependencies = [
+ "scrudb-common",
+]
+
+[[package]]
+name = "scrudb-server"
+version = "0.1.0"
+dependencies = [
+ "scrudb-common",
+ "scrudb-protocol",
+]
+
+[[package]]
+name = "scrudb-sql"
+version = "0.1.0"
+dependencies = [
+ "scrudb-common",
+]
+
+[[package]]
+name = "scrudb-storage"
+version = "0.1.0"
+dependencies = [
+ "scrudb-common",
+]

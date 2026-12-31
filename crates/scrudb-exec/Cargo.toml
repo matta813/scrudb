@@ -1,0 +1,15 @@
+[package]
+name = "scrudb-exec"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Vectorized columnar execution engine for scrudb."
+
+[dependencies]
+scrudb-common = { path = "../scrudb-common" }
+scrudb-planner = { path = "../scrudb-planner" }
+scrudb-storage = { path = "../scrudb-storage" }
+
+[lints]
+workspace = true

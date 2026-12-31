@@ -1,0 +1,13 @@
+[package]
+name = "scrudb-storage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Slotted pages, buffer pool, heap files, WAL, and MVCC storage for scrudb."
+
+[dependencies]
+scrudb-common = { path = "../scrudb-common" }
+
+[lints]
+workspace = true

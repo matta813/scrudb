@@ -1,0 +1,13 @@
+[package]
+name = "scrudb-protocol"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "PostgreSQL v3 wire protocol (pgwire), auth, TLS, and HTTP API for scrudb."
+
+[dependencies]
+scrudb-common = { path = "../scrudb-common" }
+
+[lints]
+workspace = true
