@@ -122,6 +122,10 @@ impl<'a> Parser<'a> {
         self.tokens.get(self.pos).copied().unwrap_or(self.eof)
     }
 
+    fn peek_lexeme(&self) -> &str {
+        self.tokens.get(self.pos).map_or("", |t| t.lexeme)
+    }
+
     fn peek(&self) -> TokenKind {
         self.current().kind
     }
@@ -1277,6 +1281,38 @@ impl<'a> Parser<'a> {
                     };
                     constraints.push(ColumnConstraint::References { table, column });
                 }
+                TokenKind::Ident if self.peek_lexeme().eq_ignore_ascii_case("GENERATED") => {
+                    self.advance();
+                    if self.peek_lexeme().eq_ignore_ascii_case("BY") {
+                        self.advance();
+                        if self.peek() == TokenKind::Default {
+                            self.advance();
+                        }
+                    } else if self.peek_lexeme().eq_ignore_ascii_case("ALWAYS") {
+                        self.advance();
+                    }
+                    self.expect(TokenKind::As)?;
+                    if self.peek_lexeme().eq_ignore_ascii_case("IDENTITY") {
+                        self.advance();
+                    }
+                    if self.eat(TokenKind::LParen).is_some() {
+                        while self.peek() != TokenKind::RParen && self.peek() != TokenKind::Eof {
+                            self.advance();
+                        }
+                        self.expect(TokenKind::RParen)?;
+                    }
+                }
+                TokenKind::Ident if self.peek_lexeme().eq_ignore_ascii_case("DEFERRABLE") => {
+                    self.advance();
+                    if self.peek_lexeme().eq_ignore_ascii_case("INITIALLY") {
+                        self.advance();
+                        if self.peek_lexeme().eq_ignore_ascii_case("DEFERRED")
+                            || self.peek_lexeme().eq_ignore_ascii_case("IMMEDIATE")
+                        {
+                            self.advance();
+                        }
+                    }
+                }
                 _ => break,
             }
         }
@@ -1386,6 +1422,24 @@ impl<'a> Parser<'a> {
         while self.eat(TokenKind::LBracket).is_some() {
             end = self.expect(TokenKind::RBracket)?.span;
             is_array = true;
+        }
+
+        // Support `TIMESTAMP WITH TIME ZONE` / `TIMESTAMP WITHOUT TIME ZONE`
+        // and `TIME WITH TIME ZONE` / `TIME WITHOUT TIME ZONE`.
+        if (name == "TIMESTAMP" || name == "TIME")
+            && (self.peek() == TokenKind::With
+                || self.peek_lexeme().eq_ignore_ascii_case("WITHOUT"))
+        {
+            let with_tok = self.advance();
+            let kw = with_tok.lexeme.to_ascii_uppercase();
+            if self.peek_lexeme().eq_ignore_ascii_case("TIME") {
+                self.advance();
+                if self.peek_lexeme().eq_ignore_ascii_case("ZONE") {
+                    let zone_tok = self.advance();
+                    name = format!("{name} {kw} TIME ZONE");
+                    end = zone_tok.span;
+                }
+            }
         }
 
         Ok(DataType {
