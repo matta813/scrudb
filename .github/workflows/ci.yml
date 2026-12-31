@@ -1,12 +1,11 @@
 name: CI
 
 # Branch model:
-#   `dev` is the default working branch, `main` is the release branch.
+#   `dev` is the working branch, `main` is the default/stable branch.
 #   Pull Request (to dev or main): rustfmt, clippy, cargo test, build, CI script tests, Docker smoke test, Conventional Commits.
 #   Push to dev:   same checks + container image pushed to GHCR with tags `dev` and `sha-<short>`. No release.
-#   Push to main:  same checks + container image `main` and `sha-<short>`. If commits since the last tag warrant a release
-#                  (feat, fix, perf, refactor, Breaking Change), creates a GitHub Release and tags `vX.Y.Z`, `X.Y`, `X`, `latest`.
-#   Manual tag v*: builds image and creates GitHub Release for that exact tag (if not already released).
+#   Push to main:  same checks + container image `main` and `sha-<short>`. NO automatic release.
+#   Release (opt-in): run workflow_dispatch on `main` with `create_release=true`, OR push a `v*` tag.
 on:
   push:
     branches: [dev, main]
@@ -14,6 +13,11 @@ on:
   pull_request:
     branches: [dev, main]
   workflow_dispatch:
+    inputs:
+      create_release:
+        description: "Create a GitHub Release and semver image tags (only on main)"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -140,10 +144,12 @@ jobs:
             tags=$(bash deploy/ci/image-tags.sh "${tag}" | sed "s|^|${image}:|" | paste -sd, -)
           elif [ "${GITHUB_REF_NAME}" = "main" ]; then
             tags="${image}:main,${image}:sha-${short_sha}"
-            next=$(bash deploy/ci/next-version.sh)
-            if [ -n "$next" ]; then
-              extra=$(bash deploy/ci/image-tags.sh "$next" | sed "s|^|${image}:|" | paste -sd, -)
-              tags="${tags},${extra}"
+            if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ] && [ "${{ inputs.create_release }}" = "true" ]; then
+              next=$(bash deploy/ci/next-version.sh)
+              if [ -n "$next" ]; then
+                extra=$(bash deploy/ci/image-tags.sh "$next" | sed "s|^|${image}:|" | paste -sd, -)
+                tags="${tags},${extra}"
+              fi
             fi
           else
             tags="${image}:dev,${image}:sha-${short_sha}"
@@ -176,7 +182,7 @@ jobs:
   release:
     runs-on: ubuntu-latest
     needs: image
-    if: github.ref == 'refs/heads/main' || github.ref_type == 'tag'
+    if: github.ref_type == 'tag' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.create_release == true)
     permissions:
       contents: write
     steps:
@@ -189,7 +195,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          tag=$(bash deploy/ci/release-tag.sh)
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            tag="${GITHUB_REF_NAME}"
+          else
+            tag=$(bash deploy/ci/next-version.sh)
+          fi
           if [ -z "$tag" ]; then
             echo "No release needed: only docs, test, ci, or chore commits since last tag."
             exit 0
