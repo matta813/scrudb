@@ -354,6 +354,9 @@ fn handle_cursor_or_simple(
                 )?;
             }
             Err(err) => {
+                if std::env::var_os("SCRUDB_LOG_ERRORS").is_some() {
+                    eprintln!("[scrudb error] {err} | SQL: {inner_sql}");
+                }
                 send_backend(
                     stream,
                     &BackendMessage::ErrorResponse(api_error_to_wire(&err)),
@@ -469,6 +472,9 @@ fn handle_simple_query_mode(
             send_backend(stream, &BackendMessage::CommandComplete(tag))?;
         }
         Err(err) => {
+            if std::env::var_os("SCRUDB_LOG_ERRORS").is_some() {
+                eprintln!("[scrudb error] {err} | SQL: {trimmed}");
+            }
             let wire_err = api_error_to_wire(&err);
             send_backend(stream, &BackendMessage::ErrorResponse(wire_err))?;
         }

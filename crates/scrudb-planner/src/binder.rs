@@ -964,13 +964,16 @@ impl<'a> Binder<'a> {
                         .as_ref()
                         .map(|a| a.value.clone())
                         .unwrap_or_else(|| default_expr_name(&bound, idx));
-                    let relation = if alias.is_none() {
-                        match &bound {
-                            BoundExpr::Column { col, .. } => col.relation.clone(),
-                            _ => None,
+                    let relation = match &bound {
+                        BoundExpr::Column { col, .. }
+                            if alias.is_none()
+                                || alias
+                                    .as_ref()
+                                    .is_some_and(|a| a.value.eq_ignore_ascii_case(&col.name)) =>
+                        {
+                            col.relation.clone()
                         }
-                    } else {
-                        None
+                        _ => None,
                     };
                     let out_col = OutputColumn::new(relation, col_name, bound.data_type(), true);
                     let proj_expr = if matches!(bound, BoundExpr::Window { .. }) {

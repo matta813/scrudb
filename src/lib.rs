@@ -704,6 +704,15 @@ fn extract_relname_filter(sql: &str) -> Option<String> {
     Some(rest[..end].to_string())
 }
 
+fn extract_quoted_filter(sql: &str, key: &str) -> Option<String> {
+    let lower = sql.to_ascii_lowercase();
+    let needle = format!("{key} = '");
+    let start = lower.find(&needle)? + needle.len();
+    let rest = &sql[start..];
+    let end = rest.find('\'')?;
+    Some(rest[..end].to_string())
+}
+
 fn try_pg_introspection_query(state: &DatabaseState, sql: &str) -> Option<QueryOutput> {
     let lower = sql.to_ascii_lowercase();
     if !lower.starts_with("select") {
@@ -737,6 +746,73 @@ fn try_pg_introspection_query(state: &DatabaseState, sql: &str) -> Option<QueryO
                 "used_cols".into(),
                 "reloptions".into(),
             ],
+            rows,
+            affected_rows: 0,
+            message: None,
+        });
+    }
+    if lower.contains("from pg_constraint") {
+        let conname_filter = extract_quoted_filter(sql, "conname");
+        let rows: Vec<Vec<String>> = state
+            .constraints
+            .iter()
+            .filter(|c| match &conname_filter {
+                Some(n) => c.name.eq_ignore_ascii_case(n),
+                None => true,
+            })
+            .take(if lower.starts_with("select 1") {
+                1
+            } else {
+                usize::MAX
+            })
+            .map(|c| {
+                if lower.starts_with("select 1") {
+                    vec!["1".to_string()]
+                } else {
+                    vec![c.name.clone(), c.contype.to_string()]
+                }
+            })
+            .collect();
+        let columns = if lower.starts_with("select 1") {
+            vec!["?column?".into()]
+        } else {
+            vec!["conname".into(), "contype".into()]
+        };
+        return Some(QueryOutput {
+            columns,
+            rows,
+            affected_rows: 0,
+            message: None,
+        });
+    }
+    if lower.contains("information_schema.columns") {
+        let table_filter = extract_quoted_filter(sql, "table_name");
+        let column_filter = extract_quoted_filter(sql, "column_name");
+        let mut rows: Vec<Vec<String>> = Vec::new();
+        if let Some(tbl) = &table_filter
+            && let Some(meta) = state.catalog.get_table(None, tbl)
+        {
+            for col in &meta.columns {
+                if let Some(cf) = &column_filter
+                    && !col.name.eq_ignore_ascii_case(cf)
+                {
+                    continue;
+                }
+                if lower.starts_with("select 1") {
+                    rows.push(vec!["1".to_string()]);
+                    break;
+                } else {
+                    rows.push(vec![tbl.clone(), col.name.clone()]);
+                }
+            }
+        }
+        let columns = if lower.starts_with("select 1") {
+            vec!["?column?".into()]
+        } else {
+            vec!["table_name".into(), "column_name".into()]
+        };
+        return Some(QueryOutput {
+            columns,
             rows,
             affected_rows: 0,
             message: None,

@@ -1654,6 +1654,23 @@ impl<'a> Parser<'a> {
 
     fn parse_alter(&mut self) -> Result<Statement, SqlSyntaxError> {
         let start = self.expect(TokenKind::Alter)?.span;
+        if self.eat(TokenKind::Index).is_some() {
+            let _if_exists = if self.eat(TokenKind::If).is_some() {
+                self.expect(TokenKind::Exists)?;
+                true
+            } else {
+                false
+            };
+            let name = self.parse_object_name()?;
+            while !matches!(self.peek(), TokenKind::Semicolon | TokenKind::Eof) {
+                self.advance();
+            }
+            return Ok(Statement::Set(SetStmt {
+                name,
+                value: None,
+                span: start,
+            }));
+        }
         self.expect(TokenKind::Table)?;
         let name = self.parse_object_name()?;
 
