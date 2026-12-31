@@ -17,10 +17,16 @@ use scrudb_planner::{
     OutputColumn, TableMeta, explain_plan,
 };
 use scrudb_sql::ast::{ObjectName, Statement, TransactionStmt};
+use scrudb_sql::lexer::split_statements;
 use scrudb_sql::parse_sql;
 
 /// Multi-threaded PostgreSQL v3 (`pgwire`) TCP server wired to [`Database`].
 pub mod pgwire_server;
+
+/// WAL-backed manifest & replay persistence for file-backed databases.
+pub mod persistence;
+
+use crate::persistence::WalLogStore;
 
 /// Returns the crate version string.
 pub fn version() -> &'static str {
@@ -147,6 +153,8 @@ struct DatabaseState {
     table_names: Vec<String>,
     transaction_active: bool,
     tx_snapshot: Option<(InMemoryCatalog, InMemoryTableStore, Vec<String>)>,
+    pending_wal: Vec<String>,
+    persistence: Option<WalLogStore>,
 }
 
 #[derive(Debug)]
@@ -213,11 +221,26 @@ impl Database {
             }
         }
 
+        let mut state = DatabaseState::default();
+        if !options.memory {
+            let file_path = path.expect("checked above");
+            let (wal_store, replay_sql) = WalLogStore::open_and_load(file_path, options.read_only)
+                .map_err(|e| ApiError::Internal(format!("failed to open WAL storage: {e}")))?;
+            for sql in replay_sql {
+                if let Ok(stmts) = parse_sql(&sql) {
+                    for stmt in stmts {
+                        let _ = execute_statement(&mut state, false, &stmt, None);
+                    }
+                }
+            }
+            state.persistence = Some(wal_store);
+        }
+
         Ok(Self {
             inner: Arc::new(DatabaseInner {
                 path: path.map(Path::to_path_buf),
                 options,
-                state: Mutex::new(DatabaseState::default()),
+                state: Mutex::new(state),
             }),
         })
     }
@@ -252,9 +275,24 @@ impl Database {
             .lock()
             .map_err(|_| ApiError::Internal("database state lock poisoned".to_string()))?;
 
+        let raw_stmts: Vec<&str> = split_statements(trimmed)
+            .map(|v| v.into_iter().map(|(_, s)| s).collect())
+            .unwrap_or_default();
         let mut last_output = QueryOutput::default();
-        for stmt in statements {
-            last_output = execute_statement(&mut state, self.inner.options.read_only, &stmt)?;
+        if raw_stmts.len() == statements.len() {
+            for (stmt, raw_sql) in statements.iter().zip(raw_stmts.iter()) {
+                last_output = execute_statement(
+                    &mut state,
+                    self.inner.options.read_only,
+                    stmt,
+                    Some(*raw_sql),
+                )?;
+            }
+        } else {
+            for stmt in &statements {
+                last_output =
+                    execute_statement(&mut state, self.inner.options.read_only, stmt, None)?;
+            }
         }
         Ok(last_output)
     }
@@ -451,6 +489,13 @@ impl<'a> Transaction<'a> {
             .lock()
             .map_err(|_| ApiError::Internal("database state lock poisoned".to_string()))?;
         state.tx_snapshot = None;
+        let pending = std::mem::take(&mut state.pending_wal);
+        if let Some(ref mut wal) = state.persistence {
+            for sql in pending {
+                wal.append_statement(&sql)
+                    .map_err(|e| ApiError::Internal(format!("WAL flush failed: {e}")))?;
+            }
+        }
         state.transaction_active = false;
         self.status = TxStatus::Committed;
         Ok(())
@@ -472,6 +517,7 @@ impl<'a> Transaction<'a> {
             state.store = store;
             state.table_names = table_names;
         }
+        state.pending_wal.clear();
         state.transaction_active = false;
         self.status = TxStatus::RolledBack;
         Ok(())
@@ -487,11 +533,25 @@ impl Drop for Transaction<'_> {
                     state.store = store;
                     state.table_names = table_names;
                 }
+                state.pending_wal.clear();
                 state.transaction_active = false;
             }
             self.status = TxStatus::RolledBack;
         }
     }
+}
+
+fn record_wal_if_needed(state: &mut DatabaseState, sql_opt: Option<&str>) -> ApiResult<()> {
+    let Some(sql) = sql_opt else {
+        return Ok(());
+    };
+    if state.transaction_active || state.tx_snapshot.is_some() {
+        state.pending_wal.push(sql.to_string());
+    } else if let Some(ref mut wal) = state.persistence {
+        wal.append_statement(sql)
+            .map_err(|e| ApiError::Internal(format!("WAL write failed: {e}")))?;
+    }
+    Ok(())
 }
 
 fn object_table_name(obj: &ObjectName) -> String {
@@ -537,6 +597,7 @@ fn execute_statement(
     state: &mut DatabaseState,
     read_only: bool,
     stmt: &Statement,
+    raw_sql: Option<&str>,
 ) -> ApiResult<QueryOutput> {
     match stmt {
         Statement::CreateTable(create) => {
@@ -575,6 +636,7 @@ fn execute_statement(
                 .create_table(table_name.clone(), schema)
                 .map_err(|e| ApiError::Sql(e.to_string()))?;
             state.table_names.push(table_name.clone());
+            record_wal_if_needed(state, raw_sql)?;
 
             Ok(QueryOutput {
                 message: Some(format!("CREATE TABLE {table_name}")),
@@ -601,6 +663,9 @@ fn execute_statement(
                     dropped += 1;
                 }
             }
+            if dropped > 0 {
+                record_wal_if_needed(state, raw_sql)?;
+            }
             Ok(QueryOutput {
                 message: Some(format!("DROP TABLE ({dropped})")),
                 ..Default::default()
@@ -622,6 +687,13 @@ fn execute_statement(
             }
             TransactionStmt::Commit(_) => {
                 state.tx_snapshot = None;
+                let pending = std::mem::take(&mut state.pending_wal);
+                if let Some(ref mut wal) = state.persistence {
+                    for sql in pending {
+                        wal.append_statement(&sql)
+                            .map_err(|e| ApiError::Internal(format!("WAL flush failed: {e}")))?;
+                    }
+                }
                 Ok(QueryOutput {
                     message: Some("COMMIT".to_string()),
                     ..Default::default()
@@ -633,6 +705,7 @@ fn execute_statement(
                     state.store = store;
                     state.table_names = table_names;
                 }
+                state.pending_wal.clear();
                 Ok(QueryOutput {
                     message: Some("ROLLBACK".to_string()),
                     ..Default::default()
@@ -672,6 +745,7 @@ fn execute_statement(
             let (chunk, stats) = execute_plan_profiled(&optimized, &mut state.store)
                 .map_err(|e| ApiError::Sql(e.to_string()))?;
             let affected = stats.rows_in as u64;
+            record_wal_if_needed(state, raw_sql)?;
             Ok(chunk_to_output(
                 &chunk,
                 Some(format!("affected rows: {affected}")),

@@ -1,6 +1,7 @@
 //! CLI entrypoint for the `scrudb` binary.
 
 use std::io::{self, BufRead, Write};
+use std::path::Path;
 use std::process::ExitCode as ProcessExitCode;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -22,8 +23,15 @@ fn print_output(out: &QueryOutput) {
     }
 }
 
-fn run_exec(sql: &str) -> u8 {
-    let db = match Database::open_in_memory() {
+fn open_database(data_dir: Option<&Path>) -> Result<Database, scrudb::ApiError> {
+    match data_dir {
+        Some(dir) => Database::open(dir),
+        None => Database::open_in_memory(),
+    }
+}
+
+fn run_exec(sql: &str, data_dir: Option<&Path>) -> u8 {
+    let db = match open_database(data_dir) {
         Ok(db) => db,
         Err(err) => {
             eprintln!("error: {err}");
@@ -42,8 +50,8 @@ fn run_exec(sql: &str) -> u8 {
     }
 }
 
-fn run_repl() -> u8 {
-    let db = match Database::open_in_memory() {
+fn run_repl(data_dir: Option<&Path>) -> u8 {
+    let db = match open_database(data_dir) {
         Ok(db) => db,
         Err(err) => {
             eprintln!("error: {err}");
@@ -139,9 +147,9 @@ fn run_repl() -> u8 {
     ExitCode::OK
 }
 
-fn run_serve(listen: Option<&str>) -> u8 {
+fn run_serve(listen: Option<&str>, data_dir: Option<&Path>) -> u8 {
     let addr = listen.unwrap_or("127.0.0.1:5432");
-    let db = match Database::open_in_memory() {
+    let db = match open_database(data_dir) {
         Ok(db) => db,
         Err(err) => {
             eprintln!("error: {err}");
@@ -187,10 +195,10 @@ fn main() -> ProcessExitCode {
         Command::Serve {
             config: _,
             listen,
-            data_dir: _,
-        } => run_serve(listen.as_deref()),
-        Command::Repl { data_dir: _ } => run_repl(),
-        Command::Exec { sql, data_dir: _ } => run_exec(&sql),
+            data_dir,
+        } => run_serve(listen.as_deref(), data_dir.as_deref()),
+        Command::Repl { data_dir } => run_repl(data_dir.as_deref()),
+        Command::Exec { sql, data_dir } => run_exec(&sql, data_dir.as_deref()),
         Command::Version => {
             println!("scrudb {}", scrudb::version());
             ExitCode::OK
