@@ -561,6 +561,13 @@ pub fn default_resolve_function(name: &str, arg_types: &[ColumnType]) -> Option<
         }
         "PG_BACKEND_PID" if arg_types.is_empty() => Some(ColumnType::Int),
         "PG_TABLE_IS_VISIBLE" if arg_types.len() == 1 => Some(ColumnType::Boolean),
+        "OBJ_DESCRIPTION" if (1..=2).contains(&arg_types.len()) => Some(ColumnType::Text),
+        "COL_DESCRIPTION" if arg_types.len() == 2 => Some(ColumnType::Text),
+        "PG_GET_EXPR" if (2..=3).contains(&arg_types.len()) => Some(ColumnType::Text),
+        "PG_GET_CONSTRAINTDEF" | "PG_GET_INDEXDEF" if (1..=3).contains(&arg_types.len()) => {
+            Some(ColumnType::Text)
+        }
+        "FORMAT_TYPE" if arg_types.len() == 2 => Some(ColumnType::Text),
         "ROW_NUMBER" | "RANK" | "DENSE_RANK" | "NTILE" => Some(ColumnType::BigInt),
         "LAG" | "LEAD" | "FIRST_VALUE" | "LAST_VALUE" if !arg_types.is_empty() => {
             Some(arg_types[0].clone())

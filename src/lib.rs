@@ -222,6 +222,7 @@ impl Database {
         }
 
         let mut state = DatabaseState::default();
+        seed_pg_catalog(&mut state);
         if !options.memory {
             let file_path = path.expect("checked above");
             let (wal_store, replay_sql) = WalLogStore::open_and_load(file_path, options.read_only)
@@ -554,6 +555,68 @@ fn record_wal_if_needed(state: &mut DatabaseState, sql_opt: Option<&str>) -> Api
     Ok(())
 }
 
+fn seed_pg_catalog(state: &mut DatabaseState) {
+    let pg_ns_cols = vec![
+        ColumnMeta::new("oid", ColumnType::Int),
+        ColumnMeta::new("nspname", ColumnType::Text),
+    ];
+    let pg_ns_schema: Vec<OutputColumn> = pg_ns_cols
+        .iter()
+        .map(|c| OutputColumn::new(Some("pg_namespace"), &c.name, c.data_type.clone(), true))
+        .collect();
+    state.catalog.register_table(TableMeta::new(
+        "pg_catalog",
+        "pg_namespace",
+        pg_ns_cols,
+        2.0,
+    ));
+    let _ = state.store.create_table("pg_namespace", pg_ns_schema);
+    let _ = state.store.insert_rows(
+        "pg_namespace",
+        vec![
+            vec![
+                ScalarValue::Int64(11),
+                ScalarValue::Text("pg_catalog".into()),
+            ],
+            vec![ScalarValue::Int64(2200), ScalarValue::Text("public".into())],
+        ],
+    );
+
+    let pg_class_cols = vec![
+        ColumnMeta::new("oid", ColumnType::Int),
+        ColumnMeta::new("relname", ColumnType::Text),
+        ColumnMeta::new("relnamespace", ColumnType::Int),
+        ColumnMeta::new("relkind", ColumnType::Text),
+        ColumnMeta::new("relispartition", ColumnType::Boolean),
+        ColumnMeta::new("reloptions", ColumnType::Text),
+        ColumnMeta::new("relowner", ColumnType::Int),
+    ];
+    let pg_class_schema: Vec<OutputColumn> = pg_class_cols
+        .iter()
+        .map(|c| OutputColumn::new(Some("pg_class"), &c.name, c.data_type.clone(), true))
+        .collect();
+    state
+        .catalog
+        .register_table(TableMeta::new("pg_catalog", "pg_class", pg_class_cols, 0.0));
+    let _ = state.store.create_table("pg_class", pg_class_schema);
+}
+
+fn register_pg_class_row(state: &mut DatabaseState, table_name: &str) {
+    let oid = 16384 + state.table_names.len() as i64;
+    let _ = state.store.insert_rows(
+        "pg_class",
+        vec![vec![
+            ScalarValue::Int64(oid),
+            ScalarValue::Text(table_name.to_string()),
+            ScalarValue::Int64(2200),
+            ScalarValue::Text("r".to_string()),
+            ScalarValue::Bool(false),
+            ScalarValue::Null,
+            ScalarValue::Int64(10),
+        ]],
+    );
+}
+
 fn object_table_name(obj: &ObjectName) -> String {
     obj.parts
         .last()
@@ -636,6 +699,7 @@ fn execute_statement(
                 .create_table(table_name.clone(), schema)
                 .map_err(|e| ApiError::Sql(e.to_string()))?;
             state.table_names.push(table_name.clone());
+            register_pg_class_row(state, &table_name);
             record_wal_if_needed(state, raw_sql)?;
 
             Ok(QueryOutput {

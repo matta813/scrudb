@@ -610,6 +610,12 @@ fn eval_scalar_function(name: &str, args: &[ScalarValue]) -> Result<ScalarValue>
         "CURRENT_SCHEMA" => Ok(ScalarValue::Text("public".to_string())),
         "PG_BACKEND_PID" => Ok(ScalarValue::Int64(1)),
         "PG_TABLE_IS_VISIBLE" => Ok(ScalarValue::Bool(true)),
+        "OBJ_DESCRIPTION"
+        | "COL_DESCRIPTION"
+        | "PG_GET_EXPR"
+        | "PG_GET_CONSTRAINTDEF"
+        | "PG_GET_INDEXDEF" => Ok(ScalarValue::Null),
+        "FORMAT_TYPE" => Ok(ScalarValue::Text("text".to_string())),
         "UPPER" => match args.first() {
             Some(ScalarValue::Null) | None => Ok(ScalarValue::Null),
             Some(v) => Ok(ScalarValue::Text(v.to_display_string().to_uppercase())),
