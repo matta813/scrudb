@@ -2,12 +2,15 @@
 
 use std::io::{self, BufRead, Write};
 use std::process::ExitCode as ProcessExitCode;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
+use scrudb::pgwire_server::PgServer;
 use scrudb::{Database, QueryOutput};
 use scrudb_protocol::repl::{MetaCommand, format_table, parse_meta_command};
 use scrudb_server::cli::{Command, help_text, parse_args};
-use scrudb_server::runtime::{ExitCode, handle_doctor, handle_serve};
+use scrudb_server::runtime::{ExitCode, handle_doctor};
 
 fn print_output(out: &QueryOutput) {
     if !out.columns.is_empty() {
@@ -136,6 +139,40 @@ fn run_repl() -> u8 {
     ExitCode::OK
 }
 
+fn run_serve(listen: Option<&str>) -> u8 {
+    let addr = listen.unwrap_or("127.0.0.1:5432");
+    let db = match Database::open_in_memory() {
+        Ok(db) => db,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::ERROR;
+        }
+    };
+    let server = match PgServer::bind(addr, db, 100) {
+        Ok(server) => server,
+        Err(err) => {
+            eprintln!("error: failed to bind {addr}: {err}");
+            return ExitCode::ERROR;
+        }
+    };
+    match server.local_addr() {
+        Ok(bound) => println!(
+            "scrudb {} listening on {bound} (pgwire v3)",
+            scrudb::version()
+        ),
+        Err(_) => println!(
+            "scrudb {} listening on {addr} (pgwire v3)",
+            scrudb::version()
+        ),
+    }
+    let shutdown = Arc::new(AtomicBool::new(false));
+    if let Err(err) = server.serve_until(shutdown) {
+        eprintln!("error: server exited with error: {err}");
+        return ExitCode::ERROR;
+    }
+    ExitCode::OK
+}
+
 fn main() -> ProcessExitCode {
     let command = match parse_args(std::env::args().skip(1)) {
         Ok(cmd) => cmd,
@@ -148,10 +185,10 @@ fn main() -> ProcessExitCode {
 
     let code = match command {
         Command::Serve {
-            config,
+            config: _,
             listen,
-            data_dir,
-        } => handle_serve(config.as_deref(), listen.as_deref(), data_dir.as_deref()),
+            data_dir: _,
+        } => run_serve(listen.as_deref()),
         Command::Repl { data_dir: _ } => run_repl(),
         Command::Exec { sql, data_dir: _ } => run_exec(&sql),
         Command::Version => {

@@ -1,0 +1,20 @@
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: scrudb
+  namespace: scrudb
+  labels:
+    app.kubernetes.io/name: scrudb
+    app.kubernetes.io/component: database
+    app.kubernetes.io/part-of: scrudb
+spec:
+  # With replicas: 1, minAvailable: 1 blocks voluntary evictions (e.g. kubectl drain).
+  # This protects a single-instance database from accidental downtime during routine
+  # maintenance. During planned node upgrades, either temporarily relax this PDB or
+  # scale up once HA/replication is available.
+  # Alternative: set maxUnavailable: 0 (equivalent for replicas: 1, stricter when scaling).
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: scrudb
+      app.kubernetes.io/component: database

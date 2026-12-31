@@ -1,0 +1,80 @@
+# Deny all ingress traffic to scrudb pods by default.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: scrudb-default-deny-ingress
+  namespace: scrudb
+  labels:
+    app.kubernetes.io/name: scrudb
+    app.kubernetes.io/part-of: scrudb
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+---
+# Allow pgwire (TCP/5432) only from explicitly labeled namespaces/pods.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: scrudb-allow-pgwire-ingress
+  namespace: scrudb
+  labels:
+    app.kubernetes.io/name: scrudb
+    app.kubernetes.io/component: database
+    app.kubernetes.io/part-of: scrudb
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: scrudb
+      app.kubernetes.io/component: database
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        # Allow callers within the scrudb namespace carrying the client label.
+        - podSelector:
+            matchLabels:
+              scrudb.scruzzi.com/client: "true"
+        # Allow approved external namespaces whose pods carry the client label.
+        # Label target namespaces explicitly, e.g.:
+        #   kubectl label namespace <app-ns> scrudb.scruzzi.com/access=allowed
+        - namespaceSelector:
+            matchLabels:
+              scrudb.scruzzi.com/access: allowed
+          podSelector:
+            matchLabels:
+              scrudb.scruzzi.com/client: "true"
+      ports:
+        - protocol: TCP
+          port: 5432
+---
+# Restrict egress to DNS resolution only (adjust if replication/backup sidecars are added).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: scrudb-egress
+  namespace: scrudb
+  labels:
+    app.kubernetes.io/name: scrudb
+    app.kubernetes.io/component: database
+    app.kubernetes.io/part-of: scrudb
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: scrudb
+      app.kubernetes.io/component: database
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53

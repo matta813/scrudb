@@ -19,6 +19,9 @@ use scrudb_planner::{
 use scrudb_sql::ast::{ObjectName, Statement, TransactionStmt};
 use scrudb_sql::parse_sql;
 
+/// Multi-threaded PostgreSQL v3 (`pgwire`) TCP server wired to [`Database`].
+pub mod pgwire_server;
+
 /// Returns the crate version string.
 pub fn version() -> &'static str {
     env!("CARGO_PKG_VERSION")

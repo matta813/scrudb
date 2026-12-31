@@ -1,0 +1,22 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: scrudb
+
+labels:
+  - pairs:
+      app.kubernetes.io/managed-by: kustomize
+    includeSelectors: false
+
+resources:
+  - namespace.yaml
+  - service.yaml
+  - statefulset.yaml
+  - pdb.yaml
+  - networkpolicy.yaml
+
+# Override image tag/digest in environment overlays or via Flux ImageUpdateAutomation:
+# images:
+#   - name: git.scruzzi.com/homelab/scrudb
+#     newTag: v0.1.0
+#     digest: sha256:<replace-with-pinned-digest>
