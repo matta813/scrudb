@@ -184,18 +184,120 @@ impl<'a> Binder<'a> {
                         order_scope.push_relation(qual, vec![col.clone()]);
                     }
                 }
+
+                // Allow ORDER BY to reference input columns not present in the SELECT list
+                // (e.g. `SELECT id, name FROM users ORDER BY score DESC`).
+                let hidden_candidates: Vec<OutputColumn> = match &plan {
+                    LogicalPlan::Project {
+                        input,
+                        distinct: false,
+                        ..
+                    } => input
+                        .output_schema()
+                        .into_iter()
+                        .filter(|c| {
+                            !out_schema
+                                .iter()
+                                .any(|o| o.name.eq_ignore_ascii_case(&c.name))
+                        })
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                for col in &hidden_candidates {
+                    let qual = col.relation.clone().unwrap_or_default();
+                    if let Some(rel) = order_scope
+                        .relations
+                        .iter_mut()
+                        .find(|r| r.qualifier.eq_ignore_ascii_case(&qual))
+                    {
+                        rel.columns.push(col.clone());
+                    } else {
+                        order_scope.push_relation(qual, vec![col.clone()]);
+                    }
+                }
+
                 self.scopes.push(order_scope);
                 let bound_keys_res = self.bind_order_by(&query.order_by);
                 self.scopes.pop();
                 let bound_keys = bound_keys_res?;
-                let est = plan.estimated_rows();
-                plan = LogicalPlan::Sort {
-                    input: Box::new(plan),
-                    order_by: bound_keys,
-                    limit: None,
-                    estimated_rows: est,
-                    cost: 0.0,
-                };
+
+                let mut extra_cols: Vec<OutputColumn> = Vec::new();
+                for key in &bound_keys {
+                    for cref in key.expr.referenced_columns() {
+                        if let Some(hcol) = hidden_candidates.iter().find(|c| {
+                            c.name.eq_ignore_ascii_case(&cref.name)
+                                && !extra_cols
+                                    .iter()
+                                    .any(|e| e.name.eq_ignore_ascii_case(&c.name))
+                        }) {
+                            extra_cols.push(hcol.clone());
+                        }
+                    }
+                }
+
+                if !extra_cols.is_empty()
+                    && let LogicalPlan::Project {
+                        input,
+                        mut exprs,
+                        distinct,
+                        estimated_rows,
+                        cost,
+                    } = plan
+                {
+                    for col in &extra_cols {
+                        exprs.push((
+                            BoundExpr::Column {
+                                col: ColumnRef::new(col.relation.clone(), col.name.clone()),
+                                data_type: col.data_type.clone(),
+                                span: Span::new(0, 0),
+                            },
+                            col.clone(),
+                        ));
+                    }
+                    let inner_proj = LogicalPlan::Project {
+                        input,
+                        exprs,
+                        distinct,
+                        estimated_rows,
+                        cost,
+                    };
+                    let sorted = LogicalPlan::Sort {
+                        input: Box::new(inner_proj),
+                        order_by: bound_keys,
+                        limit: None,
+                        estimated_rows,
+                        cost: 0.0,
+                    };
+                    let outer_exprs = out_schema
+                        .iter()
+                        .map(|col| {
+                            (
+                                BoundExpr::Column {
+                                    col: ColumnRef::new(col.relation.clone(), col.name.clone()),
+                                    data_type: col.data_type.clone(),
+                                    span: Span::new(0, 0),
+                                },
+                                col.clone(),
+                            )
+                        })
+                        .collect();
+                    plan = LogicalPlan::Project {
+                        input: Box::new(sorted),
+                        exprs: outer_exprs,
+                        distinct: false,
+                        estimated_rows,
+                        cost: 0.0,
+                    };
+                } else {
+                    let est = plan.estimated_rows();
+                    plan = LogicalPlan::Sort {
+                        input: Box::new(plan),
+                        order_by: bound_keys,
+                        limit: None,
+                        estimated_rows: est,
+                        cost: 0.0,
+                    };
+                }
             }
 
             if query.limit.is_some() || query.offset.is_some() {
@@ -871,12 +973,24 @@ impl<'a> Binder<'a> {
                         None
                     };
                     let out_col = OutputColumn::new(relation, col_name, bound.data_type(), true);
-                    if matches!(bound, BoundExpr::Window { .. }) {
+                    let proj_expr = if matches!(bound, BoundExpr::Window { .. }) {
                         windows.push((bound.clone(), out_col.clone()));
+                        BoundExpr::Column {
+                            col: ColumnRef::new(out_col.relation.clone(), out_col.name.clone()),
+                            data_type: out_col.data_type.clone(),
+                            span: bound.span(),
+                        }
                     } else if bound.contains_aggregate() {
                         aggs.push((bound.clone(), out_col.clone()));
-                    }
-                    proj.push((bound, out_col));
+                        BoundExpr::Column {
+                            col: ColumnRef::new(out_col.relation.clone(), out_col.name.clone()),
+                            data_type: out_col.data_type.clone(),
+                            span: bound.span(),
+                        }
+                    } else {
+                        bound
+                    };
+                    proj.push((proj_expr, out_col));
                 }
             }
         }

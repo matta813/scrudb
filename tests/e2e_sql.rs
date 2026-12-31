@@ -15,17 +15,24 @@ fn full_sql_crud_explain_and_rollback() {
         .unwrap();
     assert_eq!(ins.affected_rows, 3);
 
+    // Hidden ORDER BY column outside SELECT projection.
     let sel = db
-        .execute("SELECT id, name, score FROM users WHERE score >= 90 ORDER BY score DESC")
+        .execute("SELECT id, name FROM users WHERE score >= 90 ORDER BY score DESC")
         .unwrap();
-    assert_eq!(sel.columns, vec!["id", "name", "score"]);
+    assert_eq!(sel.columns, vec!["id", "name"]);
     assert_eq!(
         sel.rows,
         vec![
-            vec!["3".to_string(), "Charlie".to_string(), "95".to_string()],
-            vec!["1".to_string(), "Alice".to_string(), "90".to_string()],
+            vec!["3".to_string(), "Charlie".to_string()],
+            vec!["1".to_string(), "Alice".to_string()],
         ]
     );
+
+    // Unqualified aggregate query.
+    let agg = db
+        .execute("SELECT COUNT(*), SUM(score) FROM users")
+        .unwrap();
+    assert_eq!(agg.rows, vec![vec!["3".to_string(), "260".to_string()]]);
 
     let upd = db
         .execute("UPDATE users SET score = 100 WHERE name = 'Bob'")
