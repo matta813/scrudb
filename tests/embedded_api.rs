@@ -25,13 +25,7 @@ fn open_in_memory_and_share_across_threads() {
         .expect("thread should not panic")
         .expect("execute should succeed");
     assert_eq!(output.affected_rows, 0);
-    assert!(
-        output
-            .message
-            .as_deref()
-            .unwrap_or_default()
-            .contains("SELECT 1")
-    );
+    assert_eq!(output.rows, vec![vec!["1".to_string()]]);
 }
 
 #[test]
@@ -70,21 +64,23 @@ fn prepare_and_execute() {
     let first = stmt.execute().expect("first execute should succeed");
     let second = stmt.execute().expect("second execute should succeed");
     assert_eq!(first, second);
+    assert_eq!(first.rows, vec![vec!["42".to_string()]]);
 }
 
 #[test]
 fn transaction_commit_and_rollback_semantics() {
     let db = Database::open_in_memory().expect("open_in_memory should succeed");
+    db.execute("CREATE TABLE t (id INT)").expect("create table");
 
     // Auto-commit when closure returns Ok.
     let val = db
         .transaction(|tx| {
             assert!(tx.is_active());
             let out = tx.execute("INSERT INTO t VALUES (1)")?;
-            Ok(out.message.unwrap_or_default())
+            Ok(out.affected_rows)
         })
         .expect("transaction should commit");
-    assert!(val.contains("INSERT INTO t VALUES (1)"));
+    assert_eq!(val, 1);
 
     // Explicit commit marks transaction inactive.
     db.transaction(|tx| {
@@ -96,8 +92,9 @@ fn transaction_commit_and_rollback_semantics() {
     })
     .expect("explicit commit should succeed");
 
-    // Explicit rollback marks transaction inactive.
+    // Explicit rollback restores pre-transaction data.
     db.transaction(|tx| {
+        tx.execute("INSERT INTO t VALUES (2)")?;
         tx.rollback()?;
         assert!(!tx.is_active());
         assert_eq!(tx.execute("SELECT 1"), Err(ApiError::TransactionInactive));
@@ -106,16 +103,18 @@ fn transaction_commit_and_rollback_semantics() {
     })
     .expect("explicit rollback should succeed");
 
+    let after_rollback = db.execute("SELECT id FROM t ORDER BY id").unwrap();
+    assert_eq!(after_rollback.rows, vec![vec!["1".to_string()]]);
+
     // Returning Err auto-rolls back and releases the transaction slot.
     let err = db.transaction(|tx| {
-        tx.execute("SELECT 1")?;
+        tx.execute("INSERT INTO t VALUES (3)")?;
         tx.execute("")
     });
     assert_eq!(err, Err(ApiError::EmptySql));
 
-    // A subsequent transaction can run cleanly after rollback.
-    let after = db.transaction(|tx| tx.execute("SELECT 2"));
-    assert!(after.is_ok());
+    let after_err = db.execute("SELECT id FROM t ORDER BY id").unwrap();
+    assert_eq!(after_err.rows, vec![vec!["1".to_string()]]);
 
     // Nested transaction on the same handle is rejected.
     let nested = db.transaction(|_tx| db.transaction(|_inner| Ok(())));

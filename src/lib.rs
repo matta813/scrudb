@@ -1,13 +1,23 @@
 //! Core library and embedded public API for `scrudb`.
 //!
-//! This module exposes the thread-safe [`Database`] handle, [`OpenOptions`]
-//! builder, [`PreparedStatement`], [`Transaction`], [`QueryOutput`], and the
-//! [`ApiError`] / [`ApiResult`] error types.
+//! This module exposes the thread-safe [`Database`] handle wired end-to-end
+//! across the SQL parser (`scrudb-sql`), binder & cost-based optimizer
+//! (`scrudb-planner`), and vectorized execution engine (`scrudb-exec`).
 
 use std::error::Error;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+
+use scrudb_exec::{
+    DataChunk, InMemoryTableStore, ScalarValue, execute_plan, execute_plan_profiled,
+};
+use scrudb_planner::{
+    Binder, Catalog, ColumnMeta, ColumnType, ExplainFormat, InMemoryCatalog, Optimizer,
+    OutputColumn, TableMeta, explain_plan,
+};
+use scrudb_sql::ast::{ObjectName, Statement, TransactionStmt};
+use scrudb_sql::parse_sql;
 
 /// Returns the crate version string.
 pub fn version() -> &'static str {
@@ -32,6 +42,8 @@ pub enum ApiError {
     TransactionInactive,
     /// A nested or concurrent transaction was started while one is already active.
     TransactionActive,
+    /// SQL syntax, binding, planning, or execution error.
+    Sql(String),
     /// An internal synchronization or state error occurred.
     Internal(String),
 }
@@ -45,6 +57,7 @@ impl fmt::Display for ApiError {
             Self::ReadOnly => write!(f, "database is opened in read-only mode"),
             Self::TransactionInactive => write!(f, "transaction is no longer active"),
             Self::TransactionActive => write!(f, "a transaction is already active"),
+            Self::Sql(msg) => write!(f, "{msg}"),
             Self::Internal(msg) => write!(f, "internal error: {msg}"),
         }
     }
@@ -126,7 +139,11 @@ pub struct QueryOutput {
 
 #[derive(Debug, Default)]
 struct DatabaseState {
+    catalog: InMemoryCatalog,
+    store: InMemoryTableStore,
+    table_names: Vec<String>,
     transaction_active: bool,
+    tx_snapshot: Option<(InMemoryCatalog, InMemoryTableStore, Vec<String>)>,
 }
 
 #[derive(Debug)]
@@ -202,9 +219,8 @@ impl Database {
         })
     }
 
-    /// Executes a SQL statement against the database.
-    ///
-    /// Returns [`ApiError::EmptySql`] if `sql` is empty or whitespace-only.
+    /// Executes one or more SQL statements against the database and returns the
+    /// output of the final statement.
     ///
     /// # Examples
     ///
@@ -213,7 +229,7 @@ impl Database {
     ///
     /// let db = Database::open_in_memory().unwrap();
     /// let output = db.execute("SELECT 1").unwrap();
-    /// assert_eq!(output.affected_rows, 0);
+    /// assert_eq!(output.rows, vec![vec!["1".to_string()]]);
     /// assert!(db.execute("   ").is_err());
     /// ```
     pub fn execute(&self, sql: &str) -> ApiResult<QueryOutput> {
@@ -222,17 +238,25 @@ impl Database {
             return Err(ApiError::EmptySql);
         }
 
-        Ok(QueryOutput {
-            columns: Vec::new(),
-            rows: Vec::new(),
-            affected_rows: 0,
-            message: Some(format!("accepted: {trimmed}")),
-        })
+        let statements = parse_sql(trimmed).map_err(|e| ApiError::Sql(e.to_string()))?;
+        if statements.is_empty() {
+            return Err(ApiError::EmptySql);
+        }
+
+        let mut state = self
+            .inner
+            .state
+            .lock()
+            .map_err(|_| ApiError::Internal("database state lock poisoned".to_string()))?;
+
+        let mut last_output = QueryOutput::default();
+        for stmt in statements {
+            last_output = execute_statement(&mut state, self.inner.options.read_only, &stmt)?;
+        }
+        Ok(last_output)
     }
 
     /// Prepares a SQL statement for repeated execution.
-    ///
-    /// Returns [`ApiError::EmptySql`] if `sql` is empty or whitespace-only.
     ///
     /// # Examples
     ///
@@ -242,13 +266,15 @@ impl Database {
     /// let db = Database::open_in_memory().unwrap();
     /// let stmt = db.prepare("SELECT 42").unwrap();
     /// let output = stmt.execute().unwrap();
-    /// assert!(output.message.is_some());
+    /// assert_eq!(output.rows, vec![vec!["42".to_string()]]);
     /// ```
     pub fn prepare(&self, sql: &str) -> ApiResult<PreparedStatement> {
         let trimmed = sql.trim();
         if trimmed.is_empty() {
             return Err(ApiError::EmptySql);
         }
+        // Validate syntax eagerly on prepare.
+        let _ = parse_sql(trimmed).map_err(|e| ApiError::Sql(e.to_string()))?;
 
         Ok(PreparedStatement {
             db: self.clone(),
@@ -256,11 +282,11 @@ impl Database {
         })
     }
 
-    /// Runs a closure inside a database transaction.
+    /// Runs a closure inside a database transaction with real snapshot rollback.
     ///
     /// If the closure returns `Ok(value)` and the transaction is still active,
     /// it is committed automatically. If the closure returns `Err(err)` and
-    /// the transaction is still active, it is rolled back automatically.
+    /// the transaction is still active, all mutations are rolled back.
     ///
     /// # Examples
     ///
@@ -271,10 +297,10 @@ impl Database {
     /// let value = db
     ///     .transaction(|tx| {
     ///         let out = tx.execute("SELECT 1")?;
-    ///         Ok(out.message.unwrap_or_default())
+    ///         Ok(out.rows[0][0].clone())
     ///     })
     ///     .unwrap();
-    /// assert!(value.contains("SELECT 1"));
+    /// assert_eq!(value, "1");
     /// ```
     pub fn transaction<T, F>(&self, f: F) -> ApiResult<T>
     where
@@ -290,6 +316,11 @@ impl Database {
                 return Err(ApiError::TransactionActive);
             }
             state.transaction_active = true;
+            state.tx_snapshot = Some((
+                state.catalog.clone(),
+                state.store.clone(),
+                state.table_names.clone(),
+            ));
         }
 
         let mut tx = Transaction {
@@ -314,29 +345,46 @@ impl Database {
         }
     }
 
-    /// Returns `true` if this database is in-memory.
+    /// Returns `true` if the database is backed strictly by memory.
     pub fn is_in_memory(&self) -> bool {
         self.inner.options.memory
     }
 
-    /// Returns the backing file path, or `None` for in-memory databases.
+    /// Returns the database file path, or `None` for in-memory databases.
     pub fn path(&self) -> Option<&Path> {
         self.inner.path.as_deref()
     }
 
-    /// Returns the [`OpenOptions`] used to open this database.
+    /// Returns the [`OpenOptions`] used when opening this database.
     pub fn options(&self) -> OpenOptions {
         self.inner.options
     }
 
-    fn finish_transaction(&self) -> ApiResult<()> {
-        let mut state = self
+    /// Lists all table names currently registered in the catalog.
+    pub fn list_tables(&self) -> ApiResult<Vec<String>> {
+        let state = self
             .inner
             .state
             .lock()
             .map_err(|_| ApiError::Internal("database state lock poisoned".to_string()))?;
-        state.transaction_active = false;
-        Ok(())
+        let mut names = state.table_names.clone();
+        names.sort();
+        Ok(names)
+    }
+
+    /// Describes the columns `(name, type)` of a table, if it exists.
+    pub fn describe_table(&self, table: &str) -> ApiResult<Option<Vec<(String, String)>>> {
+        let state = self
+            .inner
+            .state
+            .lock()
+            .map_err(|_| ApiError::Internal("database state lock poisoned".to_string()))?;
+        Ok(state.catalog.get_table(None, table).map(|meta| {
+            meta.columns
+                .iter()
+                .map(|c| (c.name.clone(), format!("{:?}", c.data_type)))
+                .collect()
+        }))
     }
 }
 
@@ -353,7 +401,7 @@ impl PreparedStatement {
         &self.sql
     }
 
-    /// Executes the prepared statement against its bound [`Database`].
+    /// Executes the prepared statement against its database.
     pub fn execute(&self) -> ApiResult<QueryOutput> {
         self.db.execute(&self.sql)
     }
@@ -366,18 +414,16 @@ enum TxStatus {
     RolledBack,
 }
 
-/// An active transaction scoped to a [`Database::transaction`] call.
+/// An active database transaction.
 ///
-/// Dropping an active transaction automatically marks it as rolled back and
-/// releases the database's transaction slot.
-#[derive(Debug)]
+/// Dropping an active transaction automatically rolls it back.
 pub struct Transaction<'a> {
     db: &'a Database,
     status: TxStatus,
 }
 
-impl Transaction<'_> {
-    /// Returns `true` if the transaction has not yet been committed or rolled back.
+impl<'a> Transaction<'a> {
+    /// Returns `true` if this transaction has not yet been committed or rolled back.
     pub fn is_active(&self) -> bool {
         self.status == TxStatus::Active
     }
@@ -391,35 +437,258 @@ impl Transaction<'_> {
     }
 
     /// Commits the transaction.
-    ///
-    /// Returns [`ApiError::TransactionInactive`] if the transaction was already
-    /// committed or rolled back.
     pub fn commit(&mut self) -> ApiResult<()> {
         if !self.is_active() {
             return Err(ApiError::TransactionInactive);
         }
+        let mut state = self
+            .db
+            .inner
+            .state
+            .lock()
+            .map_err(|_| ApiError::Internal("database state lock poisoned".to_string()))?;
+        state.tx_snapshot = None;
+        state.transaction_active = false;
         self.status = TxStatus::Committed;
-        self.db.finish_transaction()
+        Ok(())
     }
 
-    /// Rolls back the transaction.
-    ///
-    /// Returns [`ApiError::TransactionInactive`] if the transaction was already
-    /// committed or rolled back.
+    /// Rolls back the transaction and restores the pre-transaction state.
     pub fn rollback(&mut self) -> ApiResult<()> {
         if !self.is_active() {
             return Err(ApiError::TransactionInactive);
         }
+        let mut state = self
+            .db
+            .inner
+            .state
+            .lock()
+            .map_err(|_| ApiError::Internal("database state lock poisoned".to_string()))?;
+        if let Some((catalog, store, table_names)) = state.tx_snapshot.take() {
+            state.catalog = catalog;
+            state.store = store;
+            state.table_names = table_names;
+        }
+        state.transaction_active = false;
         self.status = TxStatus::RolledBack;
-        self.db.finish_transaction()
+        Ok(())
     }
 }
 
 impl Drop for Transaction<'_> {
     fn drop(&mut self) {
         if self.status == TxStatus::Active {
+            if let Ok(mut state) = self.db.inner.state.lock() {
+                if let Some((catalog, store, table_names)) = state.tx_snapshot.take() {
+                    state.catalog = catalog;
+                    state.store = store;
+                    state.table_names = table_names;
+                }
+                state.transaction_active = false;
+            }
             self.status = TxStatus::RolledBack;
-            let _ = self.db.finish_transaction();
         }
+    }
+}
+
+fn object_table_name(obj: &ObjectName) -> String {
+    obj.parts
+        .last()
+        .map(|i| i.value.clone())
+        .unwrap_or_default()
+}
+
+fn chunk_to_output(chunk: &DataChunk, message: Option<String>, affected_rows: u64) -> QueryOutput {
+    let columns = chunk.columns.iter().map(|c| c.name.clone()).collect();
+    let row_count = chunk.num_rows();
+    let mut rows = Vec::with_capacity(row_count);
+    for r in 0..row_count {
+        let mut row = Vec::with_capacity(chunk.num_columns());
+        for c in 0..chunk.num_columns() {
+            if let Some(col) = chunk.column(c) {
+                row.push(format_scalar(&col.get(r)));
+            }
+        }
+        rows.push(row);
+    }
+    QueryOutput {
+        columns,
+        rows,
+        affected_rows,
+        message,
+    }
+}
+
+fn format_scalar(v: &ScalarValue) -> String {
+    match v {
+        ScalarValue::Null => "NULL".to_string(),
+        ScalarValue::Bool(b) => b.to_string(),
+        ScalarValue::Int64(i) => i.to_string(),
+        ScalarValue::Float64(f) => f.to_string(),
+        ScalarValue::Text(s) => s.clone(),
+        ScalarValue::Bytes(b) => format!("\\x{}", b.len()),
+    }
+}
+
+fn execute_statement(
+    state: &mut DatabaseState,
+    read_only: bool,
+    stmt: &Statement,
+) -> ApiResult<QueryOutput> {
+    match stmt {
+        Statement::CreateTable(create) => {
+            if read_only {
+                return Err(ApiError::ReadOnly);
+            }
+            let table_name = object_table_name(&create.name);
+            if state.store.has_table(&table_name) {
+                if create.if_not_exists {
+                    return Ok(QueryOutput {
+                        message: Some(format!("table '{table_name}' already exists")),
+                        ..Default::default()
+                    });
+                }
+                return Err(ApiError::Sql(format!(
+                    "table '{table_name}' already exists"
+                )));
+            }
+
+            let mut cols = Vec::with_capacity(create.columns.len());
+            let mut schema = Vec::with_capacity(create.columns.len());
+            for c in &create.columns {
+                let col_type = ColumnType::from_sql_type(&c.data_type);
+                cols.push(ColumnMeta::new(c.name.value.clone(), col_type.clone()));
+                schema.push(OutputColumn::new(
+                    Some(table_name.clone()),
+                    c.name.value.clone(),
+                    col_type,
+                    true,
+                ));
+            }
+            let meta = TableMeta::new("public", table_name.clone(), cols, 0.0);
+            state.catalog.register_table(meta);
+            state
+                .store
+                .create_table(table_name.clone(), schema)
+                .map_err(|e| ApiError::Sql(e.to_string()))?;
+            state.table_names.push(table_name.clone());
+
+            Ok(QueryOutput {
+                message: Some(format!("CREATE TABLE {table_name}")),
+                ..Default::default()
+            })
+        }
+        Statement::DropTable(drop_stmt) => {
+            if read_only {
+                return Err(ApiError::ReadOnly);
+            }
+            let mut dropped = 0usize;
+            for obj in &drop_stmt.names {
+                let table_name = object_table_name(obj);
+                let existed = state.store.drop_table(&table_name);
+                if !existed && !drop_stmt.if_exists {
+                    return Err(ApiError::Sql(format!(
+                        "table '{table_name}' does not exist"
+                    )));
+                }
+                if existed {
+                    state
+                        .table_names
+                        .retain(|n| !n.eq_ignore_ascii_case(&table_name));
+                    dropped += 1;
+                }
+            }
+            Ok(QueryOutput {
+                message: Some(format!("DROP TABLE ({dropped})")),
+                ..Default::default()
+            })
+        }
+        Statement::Transaction(tx_stmt) => match tx_stmt {
+            TransactionStmt::Begin { .. } => {
+                if state.tx_snapshot.is_none() {
+                    state.tx_snapshot = Some((
+                        state.catalog.clone(),
+                        state.store.clone(),
+                        state.table_names.clone(),
+                    ));
+                }
+                Ok(QueryOutput {
+                    message: Some("BEGIN".to_string()),
+                    ..Default::default()
+                })
+            }
+            TransactionStmt::Commit(_) => {
+                state.tx_snapshot = None;
+                Ok(QueryOutput {
+                    message: Some("COMMIT".to_string()),
+                    ..Default::default()
+                })
+            }
+            TransactionStmt::Rollback(_) => {
+                if let Some((catalog, store, table_names)) = state.tx_snapshot.take() {
+                    state.catalog = catalog;
+                    state.store = store;
+                    state.table_names = table_names;
+                }
+                Ok(QueryOutput {
+                    message: Some("ROLLBACK".to_string()),
+                    ..Default::default()
+                })
+            }
+        },
+        Statement::Explain(explain) => {
+            let mut binder = Binder::new(&state.catalog);
+            let logical = binder
+                .bind_statement(&explain.statement)
+                .map_err(|e| ApiError::Sql(e.to_string()))?;
+            let optimizer = Optimizer::new(&state.catalog);
+            let optimized = optimizer.optimize(logical);
+            let fmt = match explain.format.as_deref().map(|s| s.to_ascii_uppercase()) {
+                Some(ref f) if f == "JSON" => ExplainFormat::Json,
+                Some(ref f) if f == "TREE" => ExplainFormat::Tree,
+                _ => ExplainFormat::Text,
+            };
+            let rendered = explain_plan(&optimized, fmt);
+            Ok(QueryOutput {
+                columns: vec!["QUERY PLAN".to_string()],
+                rows: rendered.lines().map(|l| vec![l.to_string()]).collect(),
+                affected_rows: 0,
+                message: None,
+            })
+        }
+        Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) => {
+            if read_only {
+                return Err(ApiError::ReadOnly);
+            }
+            let mut binder = Binder::new(&state.catalog);
+            let logical = binder
+                .bind_statement(stmt)
+                .map_err(|e| ApiError::Sql(e.to_string()))?;
+            let optimizer = Optimizer::new(&state.catalog);
+            let optimized = optimizer.optimize(logical);
+            let (chunk, stats) = execute_plan_profiled(&optimized, &mut state.store)
+                .map_err(|e| ApiError::Sql(e.to_string()))?;
+            let affected = stats.rows_in as u64;
+            Ok(chunk_to_output(
+                &chunk,
+                Some(format!("affected rows: {affected}")),
+                affected,
+            ))
+        }
+        Statement::Query(_) => {
+            let mut binder = Binder::new(&state.catalog);
+            let logical = binder
+                .bind_statement(stmt)
+                .map_err(|e| ApiError::Sql(e.to_string()))?;
+            let optimizer = Optimizer::new(&state.catalog);
+            let optimized = optimizer.optimize(logical);
+            let chunk = execute_plan(&optimized, &mut state.store)
+                .map_err(|e| ApiError::Sql(e.to_string()))?;
+            Ok(chunk_to_output(&chunk, None, 0))
+        }
+        other => Ok(QueryOutput {
+            message: Some(format!("statement parsed (not yet wired): {other:?}")),
+            ..Default::default()
+        }),
     }
 }
