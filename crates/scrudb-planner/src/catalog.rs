@@ -594,6 +594,12 @@ impl InMemoryCatalog {
         self.tables.insert(key, table);
     }
 
+    /// Removes a table definition by optional schema and table name.
+    pub fn remove_table(&mut self, schema: Option<&str>, name: &str) -> Option<TableMeta> {
+        let key = Self::key(schema, name);
+        self.tables.remove(&key)
+    }
+
     /// Registers or replaces a view definition.
     pub fn register_view(&mut self, view: ViewDef) {
         let key = Self::key(Some(&view.schema), &view.name);
