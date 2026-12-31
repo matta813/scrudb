@@ -1,0 +1,82 @@
+name: Security Scan
+
+on:
+  schedule:
+    - cron: "0 5 * * *"
+  push:
+    branches: [dev, main]
+    paths: [Cargo.lock]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: security-scan
+  cancel-in-progress: false
+
+env:
+  TRIVY_VERSION: "0.75.0"
+  OSV_SCANNER_VERSION: "2.7.1"
+  OSV_SCANNER_SHA256: "fb7dab19a8bd9bbe5c3189f09d4b7ee1820c9553a23bac202648a56efd2f6ee8"
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Get UTC date for Trivy DB cache
+        id: date
+        run: echo "date=$(date -u +%Y-%m-%d)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache security tools (Trivy & OSV-Scanner)
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/share/security-tools
+          key: sec-tools-v1-${{ runner.os }}-${{ env.TRIVY_VERSION }}-${{ env.OSV_SCANNER_VERSION }}
+
+      - name: Cache Trivy DB (daily)
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/trivy
+          key: trivy-db-v1-${{ runner.os }}-${{ env.TRIVY_VERSION }}-${{ steps.date.outputs.date }}
+          restore-keys: |
+            trivy-db-v1-${{ runner.os }}-${{ env.TRIVY_VERSION }}-
+            trivy-db-v1-${{ runner.os }}-
+
+      - name: Install Trivy (pinned, checksum-verified)
+        run: |
+          set -euo pipefail
+          tools_dir="$HOME/.local/share/security-tools"
+          mkdir -p "$tools_dir"
+          if [ ! -x "$tools_dir/trivy" ]; then
+            base="https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}"
+            curl -fsSLO "$base/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+            curl -fsSLO "$base/trivy_${TRIVY_VERSION}_checksums.txt"
+            grep " trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz\$" "trivy_${TRIVY_VERSION}_checksums.txt" | sha256sum -c -
+            tar -xzf "trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz" -C "$tools_dir" trivy
+            rm -f "trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz" "trivy_${TRIVY_VERSION}_checksums.txt"
+          fi
+          cp "$tools_dir/trivy" ./trivy
+
+      - name: Trivy Vulnerability Report (report only)
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          ./trivy fs --scanners vuln --severity HIGH,CRITICAL --format table --skip-version-check .
+
+      - name: OSV-Scanner Report (report only)
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          tools_dir="$HOME/.local/share/security-tools"
+          mkdir -p "$tools_dir"
+          if [ ! -x "$tools_dir/osv-scanner" ]; then
+            curl -fsSLo "$tools_dir/osv-scanner" "https://github.com/google/osv-scanner/releases/download/v${OSV_SCANNER_VERSION}/osv-scanner_linux_amd64"
+            echo "${OSV_SCANNER_SHA256}  $tools_dir/osv-scanner" | sha256sum -c -
+            chmod +x "$tools_dir/osv-scanner"
+          fi
+          cp "$tools_dir/osv-scanner" ./osv-scanner
+          ./osv-scanner scan source --lockfile Cargo.lock
