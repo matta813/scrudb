@@ -13,19 +13,21 @@ cleanup() {
 }
 trap cleanup EXIT
 
-wait_for_port() {
+wait_for_ready() {
   for _ in $(seq 1 50); do
-    if python3 -c "import socket; s=socket.create_connection(('127.0.0.1', ${PORT}), 0.2); s.close()" 2>/dev/null; then
+    if PGPASSWORD=scrudb psql -h 127.0.0.1 -p "$PORT" -U scrudb -d scrudb -t -A -c "SELECT 1" >/dev/null 2>&1; then
       return 0
     fi
-    sleep 0.1
+    sleep 0.2
   done
-  echo "error: container did not open port ${PORT}" >&2
+  echo "error: container did not become ready on port ${PORT}" >&2
   docker logs "$CTR_NAME" >&2 || true
   return 1
 }
 
 docker volume create "$VOL_NAME" >/dev/null
+# Fresh Docker named volumes are owned by root:root; ensure scrudb's non-root UID 65532 can write /data.
+docker run --rm -v "${VOL_NAME}:/data" alpine:3.21 chown -R 65532:65532 /data
 
 echo "==> Starting first container and writing data"
 docker run -d --name "$CTR_NAME" \
@@ -33,7 +35,7 @@ docker run -d --name "$CTR_NAME" \
   -v "${VOL_NAME}:/data" \
   "$IMAGE" serve --listen 0.0.0.0:5432 --data-dir /data >/dev/null
 
-wait_for_port
+wait_for_ready
 
 PGPASSWORD=scrudb psql -h 127.0.0.1 -p "$PORT" -U scrudb -d scrudb -v ON_ERROR_STOP=1 <<'SQL'
 CREATE TABLE restore_test (id INT PRIMARY KEY, payload TEXT NOT NULL);
@@ -50,7 +52,7 @@ docker run -d --name "$CTR_NAME" \
   -v "${VOL_NAME}:/data" \
   "$IMAGE" serve --listen 0.0.0.0:5432 --data-dir /data >/dev/null
 
-wait_for_port
+wait_for_ready
 
 out=$(PGPASSWORD=scrudb psql -h 127.0.0.1 -p "$PORT" -U scrudb -d scrudb -t -A -v ON_ERROR_STOP=1 \
   -c "SELECT id || ':' || payload FROM restore_test ORDER BY id;")

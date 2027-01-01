@@ -16,6 +16,11 @@ fi
 tmpdir=$(mktemp -d)
 server_pid=""
 cleanup() {
+  rc=$?
+  if [ "$rc" -ne 0 ] && [ -f "${tmpdir}/server.log" ]; then
+    echo "==> scrudb server log:" >&2
+    cat "${tmpdir}/server.log" >&2 || true
+  fi
   if [ -n "$server_pid" ] && kill -0 "$server_pid" 2>/dev/null; then
     kill "$server_pid" 2>/dev/null || true
     wait "$server_pid" 2>/dev/null || true
@@ -24,7 +29,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-"$BIN" serve --listen "${HOST}:${PORT}" --data-dir "${tmpdir}/data" >"${tmpdir}/server.log" 2>&1 &
+SCRUDB_LOG_ERRORS=1 "$BIN" serve --listen "${HOST}:${PORT}" --data-dir "${tmpdir}/data" >"${tmpdir}/server.log" 2>&1 &
 server_pid=$!
 
 for _ in $(seq 1 50); do
@@ -75,9 +80,12 @@ with psycopg.connect(conninfo, autocommit=True) as conn:
 
         cur.execute("CREATE TABLE psycopg_items (id INT PRIMARY KEY, name TEXT)")
         cur.execute("INSERT INTO psycopg_items (id, name) VALUES (%s, %s)", (10, "gamma"))
+        cur.execute("SELECT id, name FROM psycopg_items")
+        all_rows = cur.fetchall()
+        print("psycopg all_rows:", all_rows)
         cur.execute("SELECT id, name FROM psycopg_items WHERE id = %s", (10,))
         row = cur.fetchone()
-        assert row is not None and (str(row[0]), row[1]) == ("10", "gamma"), f"unexpected row: {row!r}"
+        assert row is not None and (str(row[0]), row[1]) == ("10", "gamma"), f"unexpected row: {row!r}, all_rows={all_rows!r}"
 
         cur.execute("SELECT tablename FROM pg_tables WHERE schemaname = 'public'")
         tables = {r[0] for r in cur.fetchall()}
