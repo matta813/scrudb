@@ -1,0 +1,144 @@
+name: Security Scan
+
+# Runs checksum-verified Trivy (filesystem + container image) and OSV-Scanner
+# against scrudb. Uploads SARIF results to GitHub Security when running on pushes
+# to dev/main or scheduled runs.
+on:
+  schedule:
+    - cron: "0 5 * * *"
+  push:
+    branches: [dev, main]
+    paths:
+      - "Cargo.lock"
+      - "Dockerfile"
+      - ".github/workflows/security.yml"
+  pull_request:
+    branches: [dev, main]
+    paths:
+      - "Cargo.lock"
+      - "Dockerfile"
+      - ".github/workflows/security.yml"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: security-scan-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  TRIVY_VERSION: "0.75.0"
+  OSV_SCANNER_VERSION: "2.7.1"
+  OSV_SCANNER_SHA256: "fb7dab19a8bd9bbe5c3189f09d4b7ee1820c9553a23bac202648a56efd2f6ee8"
+
+jobs:
+  trivy-and-osv:
+    name: Trivy & OSV-Scanner
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Get UTC date for Trivy DB cache
+        id: date
+        run: echo "date=$(date -u +%Y-%m-%d)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache security scanners
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/.local/share/security-tools
+          key: sec-tools-v1-${{ runner.os }}-${{ env.TRIVY_VERSION }}-${{ env.OSV_SCANNER_VERSION }}
+
+      - name: Cache Trivy vulnerability DB
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/.cache/trivy
+          key: trivy-db-v1-${{ runner.os }}-${{ env.TRIVY_VERSION }}-${{ steps.date.outputs.date }}
+          restore-keys: |
+            trivy-db-v1-${{ runner.os }}-${{ env.TRIVY_VERSION }}-
+            trivy-db-v1-${{ runner.os }}-
+
+      - name: Install Trivy (pinned, checksum-verified)
+        run: |
+          set -euo pipefail
+          tools_dir="$HOME/.local/share/security-tools"
+          mkdir -p "$tools_dir"
+          if [ ! -x "$tools_dir/trivy" ]; then
+            base="https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}"
+            curl -fsSLO "$base/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+            curl -fsSLO "$base/trivy_${TRIVY_VERSION}_checksums.txt"
+            grep " trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz\$" "trivy_${TRIVY_VERSION}_checksums.txt" | sha256sum -c -
+            tar -xzf "trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz" -C "$tools_dir" trivy
+            rm -f "trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz" "trivy_${TRIVY_VERSION}_checksums.txt"
+          fi
+          echo "$tools_dir" >> "$GITHUB_PATH"
+
+      - name: Trivy filesystem scan (SARIF)
+        run: |
+          set -euo pipefail
+          trivy fs \
+            --scanners vuln,misconfig,secret \
+            --severity MEDIUM,HIGH,CRITICAL \
+            --format sarif \
+            --skip-version-check \
+            --output trivy-fs.sarif \
+            .
+          trivy fs \
+            --scanners vuln,misconfig,secret \
+            --severity HIGH,CRITICAL \
+            --format table \
+            --skip-version-check \
+            .
+
+      - name: Upload Trivy filesystem SARIF
+        if: always() && github.event_name != 'pull_request'
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4
+        with:
+          sarif_file: trivy-fs.sarif
+          category: trivy-fs
+
+      - name: Build local image for Trivy scan
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+
+      - name: Build image (load)
+        run: docker buildx build --load -t scrudb:security-scan .
+
+      - name: Trivy container image scan (HIGH,CRITICAL)
+        run: |
+          set -euo pipefail
+          trivy image \
+            --severity MEDIUM,HIGH,CRITICAL \
+            --format sarif \
+            --skip-version-check \
+            --output trivy-image.sarif \
+            scrudb:security-scan
+          trivy image \
+            --severity HIGH,CRITICAL \
+            --exit-code 1 \
+            --format table \
+            --skip-version-check \
+            scrudb:security-scan
+
+      - name: Upload Trivy image SARIF
+        if: always() && github.event_name != 'pull_request'
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4
+        with:
+          sarif_file: trivy-image.sarif
+          category: trivy-image
+
+      - name: Run OSV-Scanner (pinned, checksum-verified)
+        run: |
+          set -euo pipefail
+          tools_dir="$HOME/.local/share/security-tools"
+          mkdir -p "$tools_dir"
+          if [ ! -x "$tools_dir/osv-scanner" ]; then
+            curl -fsSLo "$tools_dir/osv-scanner" "https://github.com/google/osv-scanner/releases/download/v${OSV_SCANNER_VERSION}/osv-scanner_linux_amd64"
+            echo "${OSV_SCANNER_SHA256}  $tools_dir/osv-scanner" | sha256sum -c -
+            chmod +x "$tools_dir/osv-scanner"
+          fi
+          "$tools_dir/osv-scanner" scan source --lockfile Cargo.lock
