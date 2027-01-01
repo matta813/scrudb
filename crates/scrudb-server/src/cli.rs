@@ -65,9 +65,11 @@ GLOBAL OPTIONS:
     -V, --version    Print version information
 
 SERVE OPTIONS:
-    --config <PATH>      Path to a configuration file
-    --listen <ADDR>      Address to listen on
-    --data-dir <PATH>    Path to the data directory
+    --config <PATH>      Path to a configuration file (or set SCRUDB_CONFIG)
+    --listen <ADDR>      Address to listen on (overrides SCRUDB_LISTEN_ADDR)
+    --data-dir <PATH>    Path to the data directory (overrides SCRUDB_DATA_DIR)
+
+    Precedence: CLI flags > SCRUDB_* environment variables > config file > defaults.
 
 REPL OPTIONS:
     --data-dir <PATH>    Path to the data directory
