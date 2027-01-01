@@ -1,0 +1,46 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+language: "en-US"
+early_access: false
+
+reviews:
+  profile: "chill"
+  request_changes_workflow: false
+  high_level_summary: true
+  poem: false
+  review_status: true
+  collapse_walkthrough: true
+  auto_review:
+    enabled: true
+    drafts: false
+    base_branches:
+      - dev
+      - main
+  path_filters:
+    - "!target/**"
+    - "!Cargo.lock"
+  path_instructions:
+    - path: "**/*.rs"
+      instructions: |
+        `scrudb` is a pure-Rust SQL database (edition 2024) with two strict invariants:
+        1. Zero external crate dependencies (only standard library and workspace `scrudb-*` crates). Never suggest adding third-party crates.
+        2. Zero `unsafe` code and no `#[allow(unsafe_code)]` overrides.
+        Also check for missing doc comments (`missing_docs` is enabled) and panics on untrusted input.
+    - path: "src/pgwire_server.rs"
+      instructions: |
+        Verify PostgreSQL wire protocol v3 compliance, including `param_formats` handling
+        (text vs binary int2/int4/int8/bool), connection limits, and proper `ErrorResponse` SQLSTATE codes.
+    - path: "crates/scrudb-sql/**"
+      instructions: |
+        Untrusted SQL input enters here. Flag any potential panics, unbounded allocations,
+        or infinite loops on malformed queries.
+    - path: "crates/scrudb-storage/**"
+      instructions: |
+        Focus on durability, fsync ordering, torn-tail WAL recovery, checksum verification,
+        and cross-platform locking/filesystem safety.
+    - path: ".github/workflows/**"
+      instructions: |
+        Ensure all GitHub Actions remain pinned to full commit SHAs, use least-privilege
+        `permissions`, and set `persist-credentials: false` on `actions/checkout`.
+
+chat:
+  auto_reply: true
