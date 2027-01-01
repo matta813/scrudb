@@ -1,0 +1,57 @@
+# scrudb sample server configuration (TOML)
+#
+# Precedence (highest to lowest):
+#   1. CLI flags (--listen, --data-dir)
+#   2. Environment variables (SCRUDB_*)
+#   3. Configuration file (--config, SCRUDB_CONFIG, or platform default if present)
+#   4. Built-in defaults
+#
+# Platform default config locations (loaded automatically when present):
+#   - Linux / BSD:          /etc/scrudb/scrudb.conf
+#   - macOS (Apple Silicon): /opt/homebrew/etc/scrudb/scrudb.conf
+#   - macOS (Intel):        /usr/local/etc/scrudb/scrudb.conf
+#   - Windows:              %ProgramData%\scrudb\scrudb.conf
+#
+# Unknown keys and invalid values fail fast on startup.
+
+# Directory containing database files and WAL segments.
+# Env override: SCRUDB_DATA_DIR
+# Platform default data dir helpers:
+#   - Linux / BSD:          /var/lib/scrudb
+#   - macOS (Apple Silicon): /opt/homebrew/var/scrudb
+#   - macOS (Intel):        /usr/local/var/scrudb
+#   - Windows:              %ProgramData%\scrudb\data
+data_dir = "./data"
+
+[storage]
+# Maximum size of the buffer pool in bytes (minimum: 4096).
+# Underscores are supported for readability.
+# Env override: SCRUDB_BUFFER_POOL_SIZE_BYTES
+buffer_pool_size_bytes = 67_108_864
+
+# Write-ahead log durability mode: "fsync", "fdatasync", or "none".
+# Env override: SCRUDB_WAL_SYNC_MODE
+wal_sync_mode = "fsync"
+
+[server]
+# TCP bind address for PostgreSQL wire protocol (pgwire v3) clients.
+# Env override: SCRUDB_LISTEN_ADDR
+listen_addr = "127.0.0.1:5432"
+
+# Maximum number of concurrent client connections (must be >= 1).
+# Env override: SCRUDB_MAX_CONNECTIONS
+max_connections = 100
+
+# Optional TLS certificate and private key (PEM). Both must be set or both omitted.
+# Env overrides: SCRUDB_TLS_CERT, SCRUDB_TLS_KEY
+# tls_cert = "/etc/scrudb/cert.pem"
+# tls_key = "/etc/scrudb/key.pem"
+
+[logging]
+# Log output format: "pretty" or "json".
+# Env override: SCRUDB_LOG_FORMAT
+log_format = "pretty"
+
+# Maximum log verbosity: "trace", "debug", "info", "warn", or "error".
+# Env override: SCRUDB_LOG_LEVEL
+log_level = "info"
