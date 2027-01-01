@@ -34,10 +34,29 @@ cargo build --release --locked
 # Start TCP pgwire v3 server
 ./target/release/scrudb serve --listen 127.0.0.1:5432 --data-dir ./scrudb-data
 
+# Or load settings from a TOML configuration file
+./target/release/scrudb serve --config deploy/config/scrudb.conf.example
+
 # Execute SQL directly or open interactive REPL
 ./target/release/scrudb exec "CREATE TABLE items (id INT, name TEXT);"
 ./target/release/scrudb repl
 ```
+
+### Configuration
+
+`scrudb serve` resolves settings in strict precedence order:
+1. CLI flags (`--listen`, `--data-dir`)
+2. Environment variables (`SCRUDB_*`, plus `SCRUDB_CONFIG` for the file path)
+3. Configuration file (`--config`, `SCRUDB_CONFIG`, or platform default if present)
+4. Built-in defaults
+
+Platform default config paths loaded automatically when present:
+- Linux / BSD: `/etc/scrudb/scrudb.conf` (data dir helper: `/var/lib/scrudb`)
+- macOS (Apple Silicon): `/opt/homebrew/etc/scrudb/scrudb.conf` (data dir helper: `/opt/homebrew/var/scrudb`)
+- macOS (Intel): `/usr/local/etc/scrudb/scrudb.conf` (data dir helper: `/usr/local/var/scrudb`)
+- Windows: `%ProgramData%\scrudb\scrudb.conf` (data dir helper: `%ProgramData%\scrudb\data`)
+
+See [deploy/config/scrudb.conf.example](deploy/config/scrudb.conf.example) for all supported keys and environment overrides. Unknown keys and invalid values fail fast on startup.
 
 See [docs/quickstart.md](docs/quickstart.md) and [docs/deployment-k8s.md](docs/deployment-k8s.md).
 
