@@ -2,8 +2,9 @@
 
 use std::env;
 use std::fmt;
+use std::fs;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use crate::error::{DbError, Result};
@@ -11,6 +12,74 @@ use crate::telemetry::{LogFormat, LogLevel};
 
 /// Minimum valid buffer pool size (one 4 KiB page).
 const MIN_BUFFER_POOL_BYTES: usize = 4 * 1024;
+
+/// Default filename for the `scrudb` configuration file.
+pub const DEFAULT_CONFIG_FILENAME: &str = "scrudb.conf";
+
+/// Environment variable specifying the path to a `scrudb` configuration file.
+pub const CONFIG_PATH_ENV: &str = "SCRUDB_CONFIG";
+
+/// Returns the platform-idiomatic default configuration file path.
+///
+/// - Linux/BSD/other Unix: `/etc/scrudb/scrudb.conf`
+/// - macOS (Apple Silicon): `/opt/homebrew/etc/scrudb/scrudb.conf`
+/// - macOS (Intel): `/usr/local/etc/scrudb/scrudb.conf`
+/// - Windows: `%ProgramData%\scrudb\scrudb.conf` (falling back to `C:\ProgramData`)
+#[must_use]
+pub fn default_config_path() -> PathBuf {
+    platform_default_paths().0
+}
+
+/// Returns the platform-idiomatic default database data directory path.
+///
+/// - Linux/BSD/other Unix: `/var/lib/scrudb`
+/// - macOS (Apple Silicon): `/opt/homebrew/var/scrudb`
+/// - macOS (Intel): `/usr/local/var/scrudb`
+/// - Windows: `%ProgramData%\scrudb\data` (falling back to `C:\ProgramData`)
+#[must_use]
+pub fn default_data_dir() -> PathBuf {
+    platform_default_paths().1
+}
+
+#[cfg(target_os = "windows")]
+fn platform_default_paths() -> (PathBuf, PathBuf) {
+    let program_data = env::var("ProgramData").ok();
+    windows_default_paths(program_data.as_deref())
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn platform_default_paths() -> (PathBuf, PathBuf) {
+    (
+        PathBuf::from("/opt/homebrew/etc/scrudb").join(DEFAULT_CONFIG_FILENAME),
+        PathBuf::from("/opt/homebrew/var/scrudb"),
+    )
+}
+
+#[cfg(all(target_os = "macos", not(target_arch = "aarch64")))]
+fn platform_default_paths() -> (PathBuf, PathBuf) {
+    (
+        PathBuf::from("/usr/local/etc/scrudb").join(DEFAULT_CONFIG_FILENAME),
+        PathBuf::from("/usr/local/var/scrudb"),
+    )
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+fn platform_default_paths() -> (PathBuf, PathBuf) {
+    (
+        PathBuf::from("/etc/scrudb").join(DEFAULT_CONFIG_FILENAME),
+        PathBuf::from("/var/lib/scrudb"),
+    )
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn windows_default_paths(program_data: Option<&str>) -> (PathBuf, PathBuf) {
+    let base = program_data
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(r"C:\ProgramData");
+    let root = PathBuf::from(base).join("scrudb");
+    (root.join(DEFAULT_CONFIG_FILENAME), root.join("data"))
+}
 
 /// Write-ahead log durability mode.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
@@ -95,6 +164,26 @@ impl Default for Config {
     }
 }
 
+/// Result of resolving runtime configuration across defaults, file, environment, and CLI.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ResolvedConfig {
+    /// Final validated configuration.
+    pub config: Config,
+    /// Configuration file path that was loaded, if any.
+    pub config_path: Option<PathBuf>,
+}
+
+/// CLI override values supplied to `scrudb serve`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct CliConfigOverrides<'a> {
+    /// Explicit `--config` file path.
+    pub config_path: Option<&'a Path>,
+    /// Explicit `--listen` bind address override.
+    pub listen_addr: Option<&'a str>,
+    /// Explicit `--data-dir` directory override.
+    pub data_dir: Option<&'a Path>,
+}
+
 impl Config {
     /// Parses a minimal TOML configuration document into a [`Config`].
     ///
@@ -143,6 +232,102 @@ impl Config {
         }
 
         Ok(config)
+    }
+
+    /// Reads and parses a TOML configuration file from disk into a [`Config`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DbError`] with the file path in its message if the file cannot
+    /// be read or contains syntax errors, unknown keys, or invalid values.
+    pub fn from_toml_file(path: &Path) -> Result<Self> {
+        let contents = fs::read_to_string(path).map_err(|err| {
+            DbError::config_error(format!(
+                "failed to read config file '{}': {err}",
+                path.display()
+            ))
+        })?;
+        Self::from_toml_str(&contents)
+            .map_err(|err| err.with_context(format!("config file '{}'", path.display())))
+    }
+
+    /// Resolves server configuration using the current process environment and
+    /// platform-default config path.
+    ///
+    /// Precedence (highest to lowest):
+    /// 1. CLI flags (`--listen`, `--data-dir`)
+    /// 2. Environment variables (`SCRUDB_*`)
+    /// 3. Configuration file (`--config`, `SCRUDB_CONFIG`, or platform default if present)
+    /// 4. Built-in defaults ([`Config::default`])
+    pub fn resolve_for_serve(overrides: CliConfigOverrides<'_>) -> Result<ResolvedConfig> {
+        let default_path = default_config_path();
+        Self::resolve_from(overrides, env::vars(), Some(&default_path))
+    }
+
+    /// Resolves configuration from explicit CLI overrides, an iterator of environment
+    /// variables, and an optional default configuration file path.
+    ///
+    /// An explicitly configured file (`overrides.config_path` or `SCRUDB_CONFIG`) must
+    /// exist and be valid; the `default_config_path` is loaded only when it exists.
+    pub fn resolve_from<I, K, V>(
+        overrides: CliConfigOverrides<'_>,
+        env_vars: I,
+        default_config_path: Option<&Path>,
+    ) -> Result<ResolvedConfig>
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: AsRef<str>,
+        V: AsRef<str>,
+    {
+        let env_pairs: Vec<(String, String)> = env_vars
+            .into_iter()
+            .map(|(k, v)| (k.as_ref().to_string(), v.as_ref().to_string()))
+            .collect();
+
+        let env_config_path = env_pairs
+            .iter()
+            .rev()
+            .find(|(k, _)| k == CONFIG_PATH_ENV)
+            .map(|(_, v)| v.as_str())
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+
+        let (mut config, loaded_path) = if let Some(explicit) = overrides.config_path {
+            (
+                Self::from_toml_file(explicit)?,
+                Some(explicit.to_path_buf()),
+            )
+        } else if let Some(from_env) = env_config_path {
+            (Self::from_toml_file(&from_env)?, Some(from_env))
+        } else if let Some(default_path) = default_config_path.filter(|p| p.exists()) {
+            (
+                Self::from_toml_file(default_path)?,
+                Some(default_path.to_path_buf()),
+            )
+        } else {
+            (Self::default(), None)
+        };
+
+        config.apply_env_from(
+            env_pairs
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .filter(|(k, _)| *k != CONFIG_PATH_ENV),
+        )?;
+
+        if let Some(listen) = overrides.listen_addr {
+            config.listen_addr = listen.to_string();
+        }
+        if let Some(data_dir) = overrides.data_dir {
+            config.data_dir = data_dir.to_path_buf();
+        }
+
+        config.validate()?;
+
+        Ok(ResolvedConfig {
+            config,
+            config_path: loaded_path,
+        })
     }
 
     /// Overrides configuration fields from process environment variables prefixed with `SCRUDB_`.
@@ -442,5 +627,158 @@ mod tests {
         let err = Config::from_toml_str("unknown_setting = 123").unwrap_err();
         assert_eq!(err.kind(), crate::error::ErrorKind::ConfigError);
         assert!(err.to_string().contains("unknown configuration key"));
+    }
+
+    #[test]
+    fn platform_default_paths_are_non_empty_and_named() {
+        let cfg_path = default_config_path();
+        let data_dir = default_data_dir();
+        assert_eq!(
+            cfg_path.file_name().and_then(|s| s.to_str()),
+            Some(DEFAULT_CONFIG_FILENAME)
+        );
+        assert!(!data_dir.as_os_str().is_empty());
+        assert!(cfg_path.is_absolute());
+        assert!(data_dir.is_absolute());
+    }
+
+    #[test]
+    fn windows_default_paths_respect_program_data_and_fallback() {
+        let (cfg, data) = windows_default_paths(Some(r"D:\AppData"));
+        assert_eq!(
+            cfg,
+            PathBuf::from(r"D:\AppData")
+                .join("scrudb")
+                .join(DEFAULT_CONFIG_FILENAME)
+        );
+        assert_eq!(
+            data,
+            PathBuf::from(r"D:\AppData").join("scrudb").join("data")
+        );
+
+        let (fallback_cfg, fallback_data) = windows_default_paths(Some("   "));
+        assert_eq!(
+            fallback_cfg,
+            PathBuf::from(r"C:\ProgramData")
+                .join("scrudb")
+                .join(DEFAULT_CONFIG_FILENAME)
+        );
+        assert_eq!(
+            fallback_data,
+            PathBuf::from(r"C:\ProgramData").join("scrudb").join("data")
+        );
+    }
+
+    #[test]
+    fn loads_toml_file_and_reports_path_on_errors() {
+        let dir = env::temp_dir().join(format!("scrudb-config-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let valid = dir.join("valid.conf");
+        fs::write(&valid, "data_dir = \"/tmp/custom\"\nmax_connections = 42\n").unwrap();
+        let cfg = Config::from_toml_file(&valid).unwrap();
+        assert_eq!(cfg.data_dir, PathBuf::from("/tmp/custom"));
+        assert_eq!(cfg.max_connections, 42);
+
+        let missing = dir.join("missing.conf");
+        let err = Config::from_toml_file(&missing).unwrap_err();
+        assert_eq!(err.kind(), crate::error::ErrorKind::ConfigError);
+        assert!(err.to_string().contains("missing.conf"));
+
+        let invalid = dir.join("invalid.conf");
+        fs::write(&invalid, "bogus_key = 1\n").unwrap();
+        let err = Config::from_toml_file(&invalid).unwrap_err();
+        assert_eq!(err.kind(), crate::error::ErrorKind::ConfigError);
+        let msg = err.to_string();
+        assert!(msg.contains("invalid.conf"));
+        assert!(msg.contains("bogus_key"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_enforces_cli_over_env_over_file_over_defaults() {
+        let dir = env::temp_dir().join(format!("scrudb-resolve-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let cfg_file = dir.join("scrudb.conf");
+        fs::write(
+            &cfg_file,
+            r#"
+                data_dir = "/from/file"
+                listen_addr = "127.0.0.1:6000"
+                max_connections = 50
+                wal_sync_mode = "fdatasync"
+            "#,
+        )
+        .unwrap();
+
+        let resolved = Config::resolve_from(
+            CliConfigOverrides {
+                config_path: Some(&cfg_file),
+                listen_addr: Some("127.0.0.1:7000"),
+                data_dir: None,
+            },
+            [
+                ("SCRUDB_LISTEN_ADDR", "127.0.0.1:6500"),
+                ("SCRUDB_DATA_DIR", "/from/env"),
+                ("SCRUDB_MAX_CONNECTIONS", "75"),
+            ],
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(resolved.config_path, Some(cfg_file.clone()));
+        assert_eq!(resolved.config.listen_addr, "127.0.0.1:7000");
+        assert_eq!(resolved.config.data_dir, PathBuf::from("/from/env"));
+        assert_eq!(resolved.config.max_connections, 75);
+        assert_eq!(resolved.config.wal_sync_mode, WalSyncMode::Fdatasync);
+        assert_eq!(
+            resolved.config.buffer_pool_size_bytes,
+            Config::default().buffer_pool_size_bytes
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_handles_env_config_and_missing_default_path() {
+        let dir = env::temp_dir().join(format!("scrudb-resolve-env-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let missing_default = dir.join("nonexistent.conf");
+        let resolved = Config::resolve_from(
+            CliConfigOverrides::default(),
+            std::iter::empty::<(&str, &str)>(),
+            Some(&missing_default),
+        )
+        .unwrap();
+        assert_eq!(resolved.config_path, None);
+        assert_eq!(resolved.config, Config::default());
+
+        let env_cfg = dir.join("env.conf");
+        fs::write(&env_cfg, "max_connections = 12\n").unwrap();
+        let resolved = Config::resolve_from(
+            CliConfigOverrides::default(),
+            [(CONFIG_PATH_ENV, env_cfg.to_str().unwrap())],
+            Some(&missing_default),
+        )
+        .unwrap();
+        assert_eq!(resolved.config_path, Some(env_cfg));
+        assert_eq!(resolved.config.max_connections, 12);
+
+        let err = Config::resolve_from(
+            CliConfigOverrides::default(),
+            [(CONFIG_PATH_ENV, missing_default.to_str().unwrap())],
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), crate::error::ErrorKind::ConfigError);
+        assert!(err.to_string().contains("nonexistent.conf"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
