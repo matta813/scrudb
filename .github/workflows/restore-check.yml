@@ -1,0 +1,51 @@
+name: Restore Check
+
+# Builds the scrudb Docker image, writes data over pgwire v3 into a persisted volume,
+# removes and recreates the container, verifies data survives, and runs `scrudb doctor`.
+on:
+  pull_request:
+    branches: [dev, main]
+    paths:
+      - "Dockerfile"
+      - "src/**"
+      - "crates/scrudb-storage/**"
+      - "crates/scrudb-server/**"
+      - "deploy/ci/restore-check.sh"
+      - ".github/workflows/restore-check.yml"
+  push:
+    branches: [dev, main]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: restore-check-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  restore-check:
+    name: Container persistence & doctor check
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install psql client
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends postgresql-client >/dev/null
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+
+      - name: Build scrudb image
+        run: docker buildx build --load -t scrudb:restore-check .
+
+      - name: Run persistence, restart & doctor verification
+        run: bash deploy/ci/restore-check.sh scrudb:restore-check
