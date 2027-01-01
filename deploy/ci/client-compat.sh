@@ -84,9 +84,9 @@ with psycopg.connect(conninfo, autocommit=True) as conn:
         row = cur.fetchone()
         assert row is not None and (str(row[0]), row[1]) == ("10", "gamma"), f"unexpected row: {row!r}"
 
-        cur.execute("SELECT relname FROM pg_class")
+        cur.execute("SELECT relname FROM pg_catalog.pg_class")
         tables = {r[0] for r in cur.fetchall()}
-        assert "psycopg_items" in tables, f"missing table in pg_class: {tables}"
+        assert "psycopg_items" in tables, f"missing table in pg_catalog.pg_class: {tables}"
 
 print("psycopg compatibility checks passed")
 PY
