@@ -1,3 +1,5 @@
+//! Integration tests for `scrudb serve` configuration loading and validation.
+
 use std::env;
 use std::fs;
 use std::path::PathBuf;
