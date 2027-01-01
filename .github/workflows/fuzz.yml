@@ -1,0 +1,70 @@
+name: Fuzz
+
+# Deterministic zero-dependency fuzzing against scrudb's untrusted-input parsers
+# (scrudb-sql lexer/parser and scrudb-protocol pgwire v3 decoders).
+# Weekly and on demand; PR runs execute a fast smoke budget via ci.yml's cargo test.
+on:
+  workflow_dispatch:
+    inputs:
+      iterations:
+        description: "Fuzz iterations per target"
+        type: string
+        default: "200000"
+      seed:
+        description: "Optional PRNG seed (decimal or 0x hex)"
+        type: string
+        default: ""
+  schedule:
+    - cron: "17 4 * * 0"
+
+permissions: {}
+
+concurrency:
+  group: fuzz-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  RUST_VERSION: "1.101.0"
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  fuzz:
+    name: Fuzz SQL & pgwire decoders
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+
+      - name: Cache Cargo
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: target
+          key: fuzz-${{ runner.os }}-${{ env.RUST_VERSION }}-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          restore-keys: |
+            fuzz-${{ runner.os }}-${{ env.RUST_VERSION }}-
+            fuzz-${{ runner.os }}-
+
+      - name: Run fuzz suite (release mode)
+        env:
+          SCRUDB_FUZZ_ITERS: ${{ inputs.iterations || '200000' }}
+          SCRUDB_FUZZ_SEED: ${{ inputs.seed || '' }}
+        run: |
+          set -euo pipefail
+          seed_val="${SCRUDB_FUZZ_SEED}"
+          if [ -z "$seed_val" ]; then
+            seed_val="0x$(date -u +%Y%m%d%H%M%S)"
+          fi
+          echo "Running fuzz suite with SCRUDB_FUZZ_ITERS=${SCRUDB_FUZZ_ITERS}, SCRUDB_FUZZ_SEED=${seed_val}"
+          SCRUDB_FUZZ_ITERS="${SCRUDB_FUZZ_ITERS}" SCRUDB_FUZZ_SEED="${seed_val}" \
+            cargo test --release --locked --test fuzz_smoke -- --nocapture

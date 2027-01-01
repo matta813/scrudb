@@ -246,11 +246,12 @@ pub fn handle_connection(mut stream: TcpStream, db: Database, conn_mgr: Arc<Conn
             FrontendMessage::Bind {
                 portal,
                 statement,
+                param_formats,
                 params,
                 ..
             } => {
                 let raw = statements.get(&statement).cloned().unwrap_or_default();
-                let bound = substitute_params(&raw, &params);
+                let bound = substitute_params(&raw, &param_formats, &params);
                 portals.insert(portal, bound);
                 if send_backend(&mut stream, &BackendMessage::BindComplete).is_err() {
                     break;
@@ -300,24 +301,56 @@ fn find_param<'a>(params: &'a [(String, String)], key: &str) -> Option<&'a str> 
         .map(|(_, v)| v.as_str())
 }
 
-fn substitute_params(sql: &str, params: &[Option<Vec<u8>>]) -> String {
+fn param_format_at(param_formats: &[i16], index: usize) -> i16 {
+    match param_formats.len() {
+        0 => 0,
+        1 => param_formats[0],
+        _ => param_formats.get(index).copied().unwrap_or(0),
+    }
+}
+
+fn format_bound_param(format: i16, bytes: &[u8]) -> String {
+    if format == 1 {
+        return match bytes.len() {
+            1 => {
+                if bytes[0] != 0 {
+                    "TRUE".to_string()
+                } else {
+                    "FALSE".to_string()
+                }
+            }
+            2 => i16::from_be_bytes([bytes[0], bytes[1]]).to_string(),
+            4 => i32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]).to_string(),
+            8 => i64::from_be_bytes([
+                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            ])
+            .to_string(),
+            _ => {
+                let s = String::from_utf8_lossy(bytes);
+                format!("'{}'", s.replace('\'', "''"))
+            }
+        };
+    }
+
+    let s = String::from_utf8_lossy(bytes);
+    if s.parse::<i64>().is_ok()
+        || s.parse::<f64>().is_ok()
+        || s.eq_ignore_ascii_case("true")
+        || s.eq_ignore_ascii_case("false")
+    {
+        s.into_owned()
+    } else {
+        format!("'{}'", s.replace('\'', "''"))
+    }
+}
+
+fn substitute_params(sql: &str, param_formats: &[i16], params: &[Option<Vec<u8>>]) -> String {
     let mut out = sql.to_string();
     for (i, p) in params.iter().enumerate().rev() {
         let placeholder = format!("${}", i + 1);
         let replacement = match p {
             None => "NULL".to_string(),
-            Some(bytes) => {
-                let s = String::from_utf8_lossy(bytes);
-                if s.parse::<i64>().is_ok()
-                    || s.parse::<f64>().is_ok()
-                    || s.eq_ignore_ascii_case("true")
-                    || s.eq_ignore_ascii_case("false")
-                {
-                    s.into_owned()
-                } else {
-                    format!("'{}'", s.replace('\'', "''"))
-                }
-            }
+            Some(bytes) => format_bound_param(param_format_at(param_formats, i), bytes),
         };
         out = out.replace(&placeholder, &replacement);
     }

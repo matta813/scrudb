@@ -1,0 +1,77 @@
+name: Coverage
+
+# Line coverage across all workspace crates using cargo-llvm-cov.
+# Runs weekly and on demand; writes a markdown summary to the job summary
+# and uploads the LCOV report as an artifact.
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "30 6 * * 1"
+
+permissions: {}
+
+concurrency:
+  group: coverage-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  RUST_VERSION: "1.101.0"
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  coverage:
+    name: Workspace line coverage
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust with llvm-tools
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          components: llvm-tools-preview
+
+      - name: Cache Cargo and cargo-llvm-cov
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.cargo/bin/cargo-llvm-cov
+            target/llvm-cov-target
+          key: llvm-cov-${{ runner.os }}-${{ env.RUST_VERSION }}-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          restore-keys: |
+            llvm-cov-${{ runner.os }}-${{ env.RUST_VERSION }}-
+            llvm-cov-${{ runner.os }}-
+
+      - name: Install cargo-llvm-cov
+        run: |
+          set -euo pipefail
+          if ! command -v cargo-llvm-cov >/dev/null 2>&1; then
+            cargo install --locked cargo-llvm-cov
+          fi
+          cargo llvm-cov --version
+
+      - name: Run coverage
+        run: |
+          set -euo pipefail
+          cargo llvm-cov --workspace --locked --lcov --output-path lcov.info
+          {
+            echo "## Workspace Line Coverage"
+            echo ""
+            echo '```text'
+            cargo llvm-cov report --workspace --summary-only
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload LCOV report
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: lcov-report
+          path: lcov.info
+          retention-days: 14
