@@ -12,6 +12,71 @@ use crate::telemetry::{LogFormat, LogLevel};
 /// Minimum valid buffer pool size (one 4 KiB page).
 const MIN_BUFFER_POOL_BYTES: usize = 4 * 1024;
 
+/// Default filename for the `scrudb` configuration file.
+pub const DEFAULT_CONFIG_FILENAME: &str = "scrudb.conf";
+
+/// Returns the platform-idiomatic default configuration file path.
+///
+/// - Linux/BSD/other Unix: `/etc/scrudb/scrudb.conf`
+/// - macOS (Apple Silicon): `/opt/homebrew/etc/scrudb/scrudb.conf`
+/// - macOS (Intel): `/usr/local/etc/scrudb/scrudb.conf`
+/// - Windows: `%ProgramData%\scrudb\scrudb.conf` (falling back to `C:\ProgramData`)
+#[must_use]
+pub fn default_config_path() -> PathBuf {
+    platform_default_paths().0
+}
+
+/// Returns the platform-idiomatic default database data directory path.
+///
+/// - Linux/BSD/other Unix: `/var/lib/scrudb`
+/// - macOS (Apple Silicon): `/opt/homebrew/var/scrudb`
+/// - macOS (Intel): `/usr/local/var/scrudb`
+/// - Windows: `%ProgramData%\scrudb\data` (falling back to `C:\ProgramData`)
+#[must_use]
+pub fn default_data_dir() -> PathBuf {
+    platform_default_paths().1
+}
+
+#[cfg(target_os = "windows")]
+fn platform_default_paths() -> (PathBuf, PathBuf) {
+    let program_data = env::var("ProgramData").ok();
+    windows_default_paths(program_data.as_deref())
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn platform_default_paths() -> (PathBuf, PathBuf) {
+    (
+        PathBuf::from("/opt/homebrew/etc/scrudb").join(DEFAULT_CONFIG_FILENAME),
+        PathBuf::from("/opt/homebrew/var/scrudb"),
+    )
+}
+
+#[cfg(all(target_os = "macos", not(target_arch = "aarch64")))]
+fn platform_default_paths() -> (PathBuf, PathBuf) {
+    (
+        PathBuf::from("/usr/local/etc/scrudb").join(DEFAULT_CONFIG_FILENAME),
+        PathBuf::from("/usr/local/var/scrudb"),
+    )
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+fn platform_default_paths() -> (PathBuf, PathBuf) {
+    (
+        PathBuf::from("/etc/scrudb").join(DEFAULT_CONFIG_FILENAME),
+        PathBuf::from("/var/lib/scrudb"),
+    )
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn windows_default_paths(program_data: Option<&str>) -> (PathBuf, PathBuf) {
+    let base = program_data
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(r"C:\ProgramData");
+    let root = PathBuf::from(base).join("scrudb");
+    (root.join(DEFAULT_CONFIG_FILENAME), root.join("data"))
+}
+
 /// Write-ahead log durability mode.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
 pub enum WalSyncMode {
@@ -442,5 +507,45 @@ mod tests {
         let err = Config::from_toml_str("unknown_setting = 123").unwrap_err();
         assert_eq!(err.kind(), crate::error::ErrorKind::ConfigError);
         assert!(err.to_string().contains("unknown configuration key"));
+    }
+
+    #[test]
+    fn platform_default_paths_are_non_empty_and_named() {
+        let cfg_path = default_config_path();
+        let data_dir = default_data_dir();
+        assert_eq!(
+            cfg_path.file_name().and_then(|s| s.to_str()),
+            Some(DEFAULT_CONFIG_FILENAME)
+        );
+        assert!(!data_dir.as_os_str().is_empty());
+        assert!(cfg_path.is_absolute());
+        assert!(data_dir.is_absolute());
+    }
+
+    #[test]
+    fn windows_default_paths_respect_program_data_and_fallback() {
+        let (cfg, data) = windows_default_paths(Some(r"D:\AppData"));
+        assert_eq!(
+            cfg,
+            PathBuf::from(r"D:\AppData")
+                .join("scrudb")
+                .join(DEFAULT_CONFIG_FILENAME)
+        );
+        assert_eq!(
+            data,
+            PathBuf::from(r"D:\AppData").join("scrudb").join("data")
+        );
+
+        let (fallback_cfg, fallback_data) = windows_default_paths(Some("   "));
+        assert_eq!(
+            fallback_cfg,
+            PathBuf::from(r"C:\ProgramData")
+                .join("scrudb")
+                .join(DEFAULT_CONFIG_FILENAME)
+        );
+        assert_eq!(
+            fallback_data,
+            PathBuf::from(r"C:\ProgramData").join("scrudb").join("data")
+        );
     }
 }
