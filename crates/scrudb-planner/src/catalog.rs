@@ -548,6 +548,11 @@ pub fn default_resolve_function(name: &str, arg_types: &[ColumnType]) -> Option<
             Some(acc)
         }
         "NULLIF" if arg_types.len() == 2 => Some(arg_types[0].clone()),
+        "GREATEST" | "LEAST" if !arg_types.is_empty() => arg_types
+            .iter()
+            .find(|t| !matches!(t, ColumnType::Unknown))
+            .cloned()
+            .or_else(|| Some(arg_types[0].clone())),
         "ABS" if arg_types.len() == 1 && arg_types[0].is_numeric() => Some(arg_types[0].clone()),
         "CEIL" | "CEILING" | "FLOOR" | "ROUND" | "SQRT" if !arg_types.is_empty() => {
             Some(ColumnType::Float)

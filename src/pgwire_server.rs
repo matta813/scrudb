@@ -335,7 +335,14 @@ fn handle_cursor_or_simple(
     let upper = trimmed.to_ascii_uppercase();
 
     if upper.starts_with("DECLARE ")
-        && let Some(for_idx) = upper.find(" CURSOR FOR ")
+        && let Some((for_idx, pat_len)) = upper
+            .find(" CURSOR WITH HOLD FOR ")
+            .map(|i| (i, " CURSOR WITH HOLD FOR ".len()))
+            .or_else(|| {
+                upper
+                    .find(" CURSOR FOR ")
+                    .map(|i| (i, " CURSOR FOR ".len()))
+            })
     {
         let name_part = trimmed["DECLARE ".len()..].trim();
         let cursor_name = name_part
@@ -344,7 +351,7 @@ fn handle_cursor_or_simple(
             .unwrap_or("")
             .trim_matches('"')
             .to_string();
-        let inner_sql = trimmed[for_idx + " CURSOR FOR ".len()..].trim();
+        let inner_sql = trimmed[for_idx + pat_len..].trim();
         match db.execute(inner_sql) {
             Ok(out) => {
                 cursors.insert(cursor_name, (out, 0));
