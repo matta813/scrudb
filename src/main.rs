@@ -9,6 +9,7 @@ use std::time::Instant;
 
 use scrudb::pgwire_server::PgServer;
 use scrudb::{Database, QueryOutput};
+use scrudb_common::{CliConfigOverrides, Config};
 use scrudb_protocol::repl::{MetaCommand, format_table, parse_meta_command};
 use scrudb_server::cli::{Command, help_text, parse_args};
 use scrudb_server::runtime::{ExitCode, handle_doctor};
@@ -147,30 +148,48 @@ fn run_repl(data_dir: Option<&Path>) -> u8 {
     ExitCode::OK
 }
 
-fn run_serve(listen: Option<&str>, data_dir: Option<&Path>) -> u8 {
-    let addr = listen.unwrap_or("127.0.0.1:5432");
-    let db = match open_database(data_dir) {
+fn run_serve(config_path: Option<&Path>, listen: Option<&str>, data_dir: Option<&Path>) -> u8 {
+    let resolved = match Config::resolve_for_serve(CliConfigOverrides {
+        config_path,
+        listen_addr: listen,
+        data_dir,
+    }) {
+        Ok(resolved) => resolved,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::ERROR;
+        }
+    };
+    let config = resolved.config;
+
+    let db = match open_database(Some(&config.data_dir)) {
         Ok(db) => db,
         Err(err) => {
             eprintln!("error: {err}");
             return ExitCode::ERROR;
         }
     };
-    let server = match PgServer::bind(addr, db, 100) {
+    let server = match PgServer::bind(&config.listen_addr, db, config.max_connections) {
         Ok(server) => server,
         Err(err) => {
-            eprintln!("error: failed to bind {addr}: {err}");
+            eprintln!("error: failed to bind {}: {err}", config.listen_addr);
             return ExitCode::ERROR;
         }
     };
+    if let Some(path) = &resolved.config_path {
+        println!("loaded config from {}", path.display());
+    }
     match server.local_addr() {
         Ok(bound) => println!(
-            "scrudb {} listening on {bound} (pgwire v3)",
-            scrudb::version()
+            "scrudb {} listening on {bound} (pgwire v3, data_dir={})",
+            scrudb::version(),
+            config.data_dir.display()
         ),
         Err(_) => println!(
-            "scrudb {} listening on {addr} (pgwire v3)",
-            scrudb::version()
+            "scrudb {} listening on {} (pgwire v3, data_dir={})",
+            scrudb::version(),
+            config.listen_addr,
+            config.data_dir.display()
         ),
     }
     let shutdown = Arc::new(AtomicBool::new(false));
@@ -193,10 +212,10 @@ fn main() -> ProcessExitCode {
 
     let code = match command {
         Command::Serve {
-            config: _,
+            config,
             listen,
             data_dir,
-        } => run_serve(listen.as_deref(), data_dir.as_deref()),
+        } => run_serve(config.as_deref(), listen.as_deref(), data_dir.as_deref()),
         Command::Repl { data_dir } => run_repl(data_dir.as_deref()),
         Command::Exec { sql, data_dir } => run_exec(&sql, data_dir.as_deref()),
         Command::Version => {

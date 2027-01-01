@@ -9,7 +9,10 @@ pub mod metrics;
 pub mod telemetry;
 
 pub use checksum::{Crc32cHasher, crc32c, verify_crc32c};
-pub use config::{Config, WalSyncMode};
+pub use config::{
+    CONFIG_PATH_ENV, CliConfigOverrides, Config, DEFAULT_CONFIG_FILENAME, ResolvedConfig,
+    WalSyncMode, default_config_path, default_data_dir,
+};
 pub use dst::{
     DEFAULT_SEED, FaultKind, FaultSchedule, SEED_ENV_VAR, SimClock, SimEvent, SimOutcome, SimRng,
     SimWorld,
