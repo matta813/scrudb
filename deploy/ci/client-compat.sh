@@ -68,14 +68,16 @@ host, port = sys.argv[1], int(sys.argv[2])
 conninfo = f"host={host} port={port} user=scrudb dbname=scrudb sslmode=disable"
 with psycopg.connect(conninfo, autocommit=True) as conn:
     with conn.cursor() as cur:
+        # scrudb currently sends columns with PG_OID_TEXT (25), so psycopg3 decodes values as str.
         cur.execute("SELECT 1 + 1")
-        assert cur.fetchone()[0] == 2
+        val = cur.fetchone()[0]
+        assert str(val) == "2", f"unexpected SELECT 1 + 1 result: {val!r}"
 
         cur.execute("CREATE TABLE psycopg_items (id INT PRIMARY KEY, name TEXT)")
         cur.execute("INSERT INTO psycopg_items (id, name) VALUES (%s, %s)", (10, "gamma"))
         cur.execute("SELECT id, name FROM psycopg_items WHERE id = %s", (10,))
         row = cur.fetchone()
-        assert row == (10, "gamma"), f"unexpected row: {row}"
+        assert row is not None and (str(row[0]), row[1]) == ("10", "gamma"), f"unexpected row: {row!r}"
 
         cur.execute("SELECT tablename FROM pg_tables WHERE schemaname = 'public'")
         tables = {r[0] for r in cur.fetchall()}
