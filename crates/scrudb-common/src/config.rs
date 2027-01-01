@@ -2,8 +2,9 @@
 
 use std::env;
 use std::fmt;
+use std::fs;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use crate::error::{DbError, Result};
@@ -14,6 +15,9 @@ const MIN_BUFFER_POOL_BYTES: usize = 4 * 1024;
 
 /// Default filename for the `scrudb` configuration file.
 pub const DEFAULT_CONFIG_FILENAME: &str = "scrudb.conf";
+
+/// Environment variable specifying the path to a `scrudb` configuration file.
+pub const CONFIG_PATH_ENV: &str = "SCRUDB_CONFIG";
 
 /// Returns the platform-idiomatic default configuration file path.
 ///
@@ -208,6 +212,23 @@ impl Config {
         }
 
         Ok(config)
+    }
+
+    /// Reads and parses a TOML configuration file from disk into a [`Config`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DbError`] with the file path in its message if the file cannot
+    /// be read or contains syntax errors, unknown keys, or invalid values.
+    pub fn from_toml_file(path: &Path) -> Result<Self> {
+        let contents = fs::read_to_string(path).map_err(|err| {
+            DbError::config_error(format!(
+                "failed to read config file '{}': {err}",
+                path.display()
+            ))
+        })?;
+        Self::from_toml_str(&contents)
+            .map_err(|err| err.with_context(format!("config file '{}'", path.display())))
     }
 
     /// Overrides configuration fields from process environment variables prefixed with `SCRUDB_`.
@@ -547,5 +568,33 @@ mod tests {
             fallback_data,
             PathBuf::from(r"C:\ProgramData").join("scrudb").join("data")
         );
+    }
+
+    #[test]
+    fn loads_toml_file_and_reports_path_on_errors() {
+        let dir = env::temp_dir().join(format!("scrudb-config-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let valid = dir.join("valid.conf");
+        fs::write(&valid, "data_dir = \"/tmp/custom\"\nmax_connections = 42\n").unwrap();
+        let cfg = Config::from_toml_file(&valid).unwrap();
+        assert_eq!(cfg.data_dir, PathBuf::from("/tmp/custom"));
+        assert_eq!(cfg.max_connections, 42);
+
+        let missing = dir.join("missing.conf");
+        let err = Config::from_toml_file(&missing).unwrap_err();
+        assert_eq!(err.kind(), crate::error::ErrorKind::ConfigError);
+        assert!(err.to_string().contains("missing.conf"));
+
+        let invalid = dir.join("invalid.conf");
+        fs::write(&invalid, "bogus_key = 1\n").unwrap();
+        let err = Config::from_toml_file(&invalid).unwrap_err();
+        assert_eq!(err.kind(), crate::error::ErrorKind::ConfigError);
+        let msg = err.to_string();
+        assert!(msg.contains("invalid.conf"));
+        assert!(msg.contains("bogus_key"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
