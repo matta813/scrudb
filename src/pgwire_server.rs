@@ -10,7 +10,7 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use scrudb_common::SqlState;
 use scrudb_protocol::conn::ConnectionManager;
@@ -19,6 +19,7 @@ use scrudb_protocol::pgwire::{
     decode_frontend, decode_startup, encode_backend,
 };
 
+use crate::http_server::ServerMetrics;
 use crate::{ApiError, Database, QueryOutput};
 
 /// PostgreSQL OID for `TEXT` columns returned in `RowDescription`.
@@ -67,6 +68,7 @@ pub struct PgServer {
     listener: TcpListener,
     db: Database,
     conn_mgr: Arc<ConnectionManager>,
+    metrics: ServerMetrics,
     config: PgServerConfig,
 }
 
@@ -82,6 +84,7 @@ impl PgServer {
             listener,
             db,
             conn_mgr: Arc::new(ConnectionManager::new(max_connections)),
+            metrics: ServerMetrics::new(max_connections),
             config,
         })
     }
@@ -94,6 +97,7 @@ impl PgServer {
             listener,
             db,
             conn_mgr: Arc::new(ConnectionManager::new(max_connections)),
+            metrics: ServerMetrics::new(max_connections),
             config,
         })
     }
@@ -113,6 +117,11 @@ impl PgServer {
         Arc::clone(&self.conn_mgr)
     }
 
+    /// Returns a clone of the shared [`ServerMetrics`].
+    pub fn metrics(&self) -> ServerMetrics {
+        self.metrics.clone()
+    }
+
     /// Accepts and serves connections on dedicated worker threads until `shutdown` is set.
     ///
     /// The accept loop polls non-blockingly so setting `shutdown` to `true` causes a
@@ -128,8 +137,9 @@ impl PgServer {
                     let _ = stream.set_nonblocking(false);
                     let db = self.db.clone();
                     let conn_mgr = Arc::clone(&self.conn_mgr);
+                    let metrics = self.metrics.clone();
                     let handle = thread::spawn(move || {
-                        handle_connection(stream, db, conn_mgr);
+                        handle_connection_with_metrics(stream, db, conn_mgr, Some(&metrics));
                     });
                     handles.push(handle);
                 }
@@ -157,7 +167,16 @@ impl PgServer {
 /// Supports optional `SSLRequest` negotiation (always declined with `'N'`),
 /// `CancelRequest`, simple `Query` execution, `Sync`, and `Terminate`.
 /// Enforces connection limits via `conn_mgr`, returning SQLSTATE `53300` when full.
-pub fn handle_connection(mut stream: TcpStream, db: Database, conn_mgr: Arc<ConnectionManager>) {
+pub fn handle_connection(stream: TcpStream, db: Database, conn_mgr: Arc<ConnectionManager>) {
+    handle_connection_with_metrics(stream, db, conn_mgr, None);
+}
+
+fn handle_connection_with_metrics(
+    mut stream: TcpStream,
+    db: Database,
+    conn_mgr: Arc<ConnectionManager>,
+    metrics: Option<&ServerMetrics>,
+) {
     let client_addr = stream
         .peer_addr()
         .map(|addr| addr.to_string())
@@ -197,6 +216,9 @@ pub fn handle_connection(mut stream: TcpStream, db: Database, conn_mgr: Arc<Conn
             return;
         }
     };
+    if let Some(m) = metrics {
+        m.record_connection();
+    }
 
     let token = conn.cancel_token();
     let startup_replies = [
@@ -231,7 +253,9 @@ pub fn handle_connection(mut stream: TcpStream, db: Database, conn_mgr: Arc<Conn
 
         match msg {
             FrontendMessage::Query(sql) => {
-                if handle_cursor_or_simple(&mut stream, &db, &mut cursors, &sql, true).is_err() {
+                if handle_cursor_or_simple(&mut stream, &db, &mut cursors, &sql, true, metrics)
+                    .is_err()
+                {
                     break;
                 }
             }
@@ -264,7 +288,9 @@ pub fn handle_connection(mut stream: TcpStream, db: Database, conn_mgr: Arc<Conn
             }
             FrontendMessage::Execute { portal, .. } => {
                 let sql = portals.get(&portal).cloned().unwrap_or_default();
-                if handle_cursor_or_simple(&mut stream, &db, &mut cursors, &sql, false).is_err() {
+                if handle_cursor_or_simple(&mut stream, &db, &mut cursors, &sql, false, metrics)
+                    .is_err()
+                {
                     break;
                 }
             }
@@ -363,6 +389,7 @@ fn handle_cursor_or_simple(
     cursors: &mut HashMap<String, (QueryOutput, usize)>,
     sql: &str,
     send_ready: bool,
+    metrics: Option<&ServerMetrics>,
 ) -> io::Result<()> {
     let trimmed = sql.trim().trim_end_matches(';').trim();
     let upper = trimmed.to_ascii_uppercase();
@@ -385,8 +412,12 @@ fn handle_cursor_or_simple(
             .trim_matches('"')
             .to_string();
         let inner_sql = trimmed[for_idx + pat_len..].trim();
+        let start = Instant::now();
         match db.execute(inner_sql) {
             Ok(out) => {
+                if let Some(m) = metrics {
+                    m.record_query(start.elapsed(), true);
+                }
                 cursors.insert(cursor_name, (out, 0));
                 send_backend(
                     stream,
@@ -394,6 +425,9 @@ fn handle_cursor_or_simple(
                 )?;
             }
             Err(err) => {
+                if let Some(m) = metrics {
+                    m.record_query(start.elapsed(), false);
+                }
                 if std::env::var_os("SCRUDB_LOG_ERRORS").is_some() {
                     eprintln!("[scrudb error] {err} | SQL: {inner_sql}");
                 }
@@ -455,7 +489,7 @@ fn handle_cursor_or_simple(
         };
     }
 
-    handle_simple_query_mode(stream, db, sql, send_ready)
+    handle_simple_query_mode(stream, db, sql, send_ready, metrics)
 }
 
 fn send_rows(stream: &mut TcpStream, columns: &[String], rows: &[Vec<String>]) -> io::Result<()> {
@@ -494,6 +528,7 @@ fn handle_simple_query_mode(
     db: &Database,
     sql: &str,
     send_ready: bool,
+    metrics: Option<&ServerMetrics>,
 ) -> io::Result<()> {
     let trimmed = sql.trim();
     if trimmed.is_empty() {
@@ -505,13 +540,20 @@ fn handle_simple_query_mode(
         };
     }
 
+    let start = Instant::now();
     match db.execute(trimmed) {
         Ok(out) => {
+            if let Some(m) = metrics {
+                m.record_query(start.elapsed(), true);
+            }
             send_rows(stream, &out.columns, &out.rows)?;
             let tag = command_complete_tag(trimmed, &out);
             send_backend(stream, &BackendMessage::CommandComplete(tag))?;
         }
         Err(err) => {
+            if let Some(m) = metrics {
+                m.record_query(start.elapsed(), false);
+            }
             if std::env::var_os("SCRUDB_LOG_ERRORS").is_some() {
                 eprintln!("[scrudb error] {err} | SQL: {trimmed}");
             }

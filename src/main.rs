@@ -4,9 +4,11 @@ use std::io::{self, BufRead, Write};
 use std::path::Path;
 use std::process::ExitCode as ProcessExitCode;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
 use std::time::Instant;
 
+use scrudb::http_server::HttpServer;
 use scrudb::pgwire_server::PgServer;
 use scrudb::{Database, QueryOutput};
 use scrudb_common::{CliConfigOverrides, Config};
@@ -148,11 +150,19 @@ fn run_repl(data_dir: Option<&Path>) -> u8 {
     ExitCode::OK
 }
 
-fn run_serve(config_path: Option<&Path>, listen: Option<&str>, data_dir: Option<&Path>) -> u8 {
+fn run_serve(
+    config_path: Option<&Path>,
+    listen: Option<&str>,
+    data_dir: Option<&Path>,
+    metrics_listen: Option<&str>,
+    enable_http_query: bool,
+) -> u8 {
     let resolved = match Config::resolve_for_serve(CliConfigOverrides {
         config_path,
         listen_addr: listen,
         data_dir,
+        metrics_listen_addr: metrics_listen,
+        http_query_enabled: if enable_http_query { Some(true) } else { None },
     }) {
         Ok(resolved) => resolved,
         Err(err) => {
@@ -162,6 +172,9 @@ fn run_serve(config_path: Option<&Path>, listen: Option<&str>, data_dir: Option<
     };
     let config = resolved.config;
 
+    let ready = Arc::new(AtomicBool::new(false));
+    let shutdown = Arc::new(AtomicBool::new(false));
+
     let db = match open_database(Some(&config.data_dir)) {
         Ok(db) => db,
         Err(err) => {
@@ -169,13 +182,44 @@ fn run_serve(config_path: Option<&Path>, listen: Option<&str>, data_dir: Option<
             return ExitCode::ERROR;
         }
     };
-    let server = match PgServer::bind(&config.listen_addr, db, config.max_connections) {
+    let server = match PgServer::bind(&config.listen_addr, db.clone(), config.max_connections) {
         Ok(server) => server,
         Err(err) => {
             eprintln!("error: failed to bind {}: {err}", config.listen_addr);
             return ExitCode::ERROR;
         }
     };
+    let http_handle = if let Some(ref http_addr) = config.metrics_listen_addr {
+        let http_server = match HttpServer::bind(
+            http_addr,
+            db,
+            server.connection_manager(),
+            server.metrics(),
+            Arc::clone(&ready),
+            config.http_query_enabled,
+        ) {
+            Ok(http) => http,
+            Err(err) => {
+                eprintln!("error: failed to bind HTTP listener {http_addr}: {err}");
+                return ExitCode::ERROR;
+            }
+        };
+        let bound_http = http_server
+            .local_addr()
+            .map(|a| a.to_string())
+            .unwrap_or_else(|_| http_addr.clone());
+        println!(
+            "scrudb HTTP observability listening on {bound_http} (query_api={})",
+            config.http_query_enabled
+        );
+        let http_shutdown = Arc::clone(&shutdown);
+        Some(thread::spawn(move || {
+            let _ = http_server.serve_until(http_shutdown);
+        }))
+    } else {
+        None
+    };
+
     if let Some(path) = &resolved.config_path {
         println!("loaded config from {}", path.display());
     }
@@ -192,8 +236,14 @@ fn run_serve(config_path: Option<&Path>, listen: Option<&str>, data_dir: Option<
             config.data_dir.display()
         ),
     }
-    let shutdown = Arc::new(AtomicBool::new(false));
-    if let Err(err) = server.serve_until(shutdown) {
+    ready.store(true, Ordering::Release);
+    let result = server.serve_until(Arc::clone(&shutdown));
+    ready.store(false, Ordering::Release);
+    shutdown.store(true, Ordering::Release);
+    if let Some(handle) = http_handle {
+        let _ = handle.join();
+    }
+    if let Err(err) = result {
         eprintln!("error: server exited with error: {err}");
         return ExitCode::ERROR;
     }
@@ -215,7 +265,15 @@ fn main() -> ProcessExitCode {
             config,
             listen,
             data_dir,
-        } => run_serve(config.as_deref(), listen.as_deref(), data_dir.as_deref()),
+            metrics_listen,
+            enable_http_query,
+        } => run_serve(
+            config.as_deref(),
+            listen.as_deref(),
+            data_dir.as_deref(),
+            metrics_listen.as_deref(),
+            enable_http_query,
+        ),
         Command::Repl { data_dir } => run_repl(data_dir.as_deref()),
         Command::Exec { sql, data_dir } => run_exec(&sql, data_dir.as_deref()),
         Command::Version => {

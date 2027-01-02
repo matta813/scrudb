@@ -42,6 +42,14 @@ listen_addr = "127.0.0.1:5432"
 # Env override: SCRUDB_MAX_CONNECTIONS
 max_connections = 100
 
+# Optional HTTP bind address for /healthz, /readyz, /metrics, and optional /query.
+# Env override: SCRUDB_METRICS_LISTEN_ADDR
+# metrics_listen_addr = "127.0.0.1:9187"
+
+# Enable POST /query JSON API on the HTTP listener (disabled by default).
+# Env override: SCRUDB_HTTP_QUERY_ENABLED
+http_query_enabled = false
+
 # Optional TLS certificate and private key (PEM). Both must be set or both omitted.
 # Env overrides: SCRUDB_TLS_CERT, SCRUDB_TLS_KEY
 # tls_cert = "/etc/scrudb/cert.pem"
