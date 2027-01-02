@@ -16,6 +16,10 @@ pub enum Command {
         listen: Option<String>,
         /// Optional path to the database data directory.
         data_dir: Option<PathBuf>,
+        /// Optional HTTP bind address for `/healthz`, `/readyz`, `/metrics`, and optional `/query`.
+        metrics_listen: Option<String>,
+        /// Explicitly enable the HTTP `POST /query` JSON API when the HTTP listener is active.
+        enable_http_query: bool,
     },
     /// Start an interactive SQL REPL session.
     Repl {
@@ -65,9 +69,13 @@ GLOBAL OPTIONS:
     -V, --version    Print version information
 
 SERVE OPTIONS:
-    --config <PATH>      Path to a configuration file (or set SCRUDB_CONFIG)
-    --listen <ADDR>      Address to listen on (overrides SCRUDB_LISTEN_ADDR)
-    --data-dir <PATH>    Path to the data directory (overrides SCRUDB_DATA_DIR)
+    --config <PATH>           Path to a configuration file (or set SCRUDB_CONFIG)
+    --listen <ADDR>           Address to listen on (overrides SCRUDB_LISTEN_ADDR)
+    --data-dir <PATH>         Path to the data directory (overrides SCRUDB_DATA_DIR)
+    --metrics-listen <ADDR>   Bind HTTP /healthz, /readyz, /metrics listener
+                              (overrides SCRUDB_METRICS_LISTEN_ADDR)
+    --enable-http-query       Enable POST /query JSON endpoint on the HTTP listener
+                              (overrides SCRUDB_HTTP_QUERY_ENABLED)
 
     Precedence: CLI flags > SCRUDB_* environment variables > config file > defaults.
 
@@ -149,6 +157,8 @@ where
     let mut config = None;
     let mut listen = None;
     let mut data_dir = None;
+    let mut metrics_listen = None;
+    let mut enable_http_query = false;
 
     while let Some(arg) = iter.next() {
         let (flag, inline) = split_flag(&arg);
@@ -163,6 +173,12 @@ where
             "--data-dir" => {
                 data_dir = Some(PathBuf::from(take_value("--data-dir", inline, &mut iter)?));
             }
+            "--metrics-listen" => {
+                metrics_listen = Some(take_value("--metrics-listen", inline, &mut iter)?);
+            }
+            "--enable-http-query" if inline.is_none() => {
+                enable_http_query = true;
+            }
             _ => return Err(format!("unknown argument '{arg}' for serve")),
         }
     }
@@ -171,6 +187,8 @@ where
         config,
         listen,
         data_dir,
+        metrics_listen,
+        enable_http_query,
     })
 }
 
@@ -291,6 +309,8 @@ mod tests {
                 config: None,
                 listen: None,
                 data_dir: None,
+                metrics_listen: None,
+                enable_http_query: false,
             })
         );
         assert_eq!(
@@ -302,11 +322,16 @@ mod tests {
                 "127.0.0.1:5432",
                 "--data-dir",
                 "/var/lib/scrudb",
+                "--metrics-listen",
+                "127.0.0.1:9187",
+                "--enable-http-query",
             ]),
             Ok(Command::Serve {
                 config: Some(PathBuf::from("/etc/scrudb.toml")),
                 listen: Some("127.0.0.1:5432".to_string()),
                 data_dir: Some(PathBuf::from("/var/lib/scrudb")),
+                metrics_listen: Some("127.0.0.1:9187".to_string()),
+                enable_http_query: true,
             })
         );
         assert_eq!(
@@ -315,11 +340,14 @@ mod tests {
                 "--config=cfg.toml",
                 "--listen=0.0.0.0:7000",
                 "--data-dir=./db",
+                "--metrics-listen=127.0.0.1:9188",
             ]),
             Ok(Command::Serve {
                 config: Some(PathBuf::from("cfg.toml")),
                 listen: Some("0.0.0.0:7000".to_string()),
                 data_dir: Some(PathBuf::from("./db")),
+                metrics_listen: Some("127.0.0.1:9188".to_string()),
+                enable_http_query: false,
             })
         );
     }
@@ -329,6 +357,8 @@ mod tests {
         assert!(parse(&["serve", "--config"]).is_err());
         assert!(parse(&["serve", "--listen="]).is_err());
         assert!(parse(&["serve", "--data-dir"]).is_err());
+        assert!(parse(&["serve", "--metrics-listen="]).is_err());
+        assert!(parse(&["serve", "--enable-http-query=true"]).is_err());
         assert!(parse(&["serve", "--bogus"]).is_err());
     }
 

@@ -23,6 +23,9 @@ use scrudb_sql::parse_sql;
 /// Multi-threaded PostgreSQL v3 (`pgwire`) TCP server wired to [`Database`].
 pub mod pgwire_server;
 
+/// Minimal HTTP/1.1 observability (`/healthz`, `/readyz`, `/metrics`) and optional `/query` server.
+pub mod http_server;
+
 /// WAL-backed manifest & replay persistence for file-backed databases.
 pub mod persistence;
 

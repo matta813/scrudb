@@ -138,6 +138,10 @@ pub struct Config {
     pub listen_addr: String,
     /// Maximum concurrent client connections.
     pub max_connections: usize,
+    /// Optional TCP bind address for HTTP `/healthz`, `/readyz`, `/metrics`, and optional `/query`.
+    pub metrics_listen_addr: Option<String>,
+    /// Whether the HTTP `POST /query` JSON API is enabled on the metrics listener.
+    pub http_query_enabled: bool,
     /// Optional path to a PEM-encoded TLS certificate file.
     pub tls_cert: Option<PathBuf>,
     /// Optional path to a PEM-encoded TLS private key file.
@@ -156,6 +160,8 @@ impl Default for Config {
             wal_sync_mode: WalSyncMode::Fsync,
             listen_addr: String::from("127.0.0.1:5432"),
             max_connections: 100,
+            metrics_listen_addr: None,
+            http_query_enabled: false,
             tls_cert: None,
             tls_key: None,
             log_format: LogFormat::Pretty,
@@ -182,6 +188,10 @@ pub struct CliConfigOverrides<'a> {
     pub listen_addr: Option<&'a str>,
     /// Explicit `--data-dir` directory override.
     pub data_dir: Option<&'a Path>,
+    /// Explicit `--metrics-listen` bind address override.
+    pub metrics_listen_addr: Option<&'a str>,
+    /// Explicit `--enable-http-query` override.
+    pub http_query_enabled: Option<bool>,
 }
 
 impl Config {
@@ -321,6 +331,12 @@ impl Config {
         if let Some(data_dir) = overrides.data_dir {
             config.data_dir = data_dir.to_path_buf();
         }
+        if let Some(metrics_listen) = overrides.metrics_listen_addr {
+            config.metrics_listen_addr = opt_string(metrics_listen);
+        }
+        if let Some(http_query_enabled) = overrides.http_query_enabled {
+            config.http_query_enabled = http_query_enabled;
+        }
 
         config.validate()?;
 
@@ -357,6 +373,12 @@ impl Config {
                 "SCRUDB_MAX_CONNECTIONS" => {
                     self.max_connections = parse_usize(key, value)?;
                 }
+                "SCRUDB_METRICS_LISTEN_ADDR" => {
+                    self.metrics_listen_addr = opt_string(value);
+                }
+                "SCRUDB_HTTP_QUERY_ENABLED" => {
+                    self.http_query_enabled = parse_bool(key, value)?;
+                }
                 "SCRUDB_TLS_CERT" => self.tls_cert = opt_path(value),
                 "SCRUDB_TLS_KEY" => self.tls_key = opt_path(value),
                 "SCRUDB_LOG_FORMAT" => {
@@ -392,6 +414,13 @@ impl Config {
                 self.listen_addr
             )));
         }
+        if let Some(ref addr) = self.metrics_listen_addr
+            && addr.parse::<SocketAddr>().is_err()
+        {
+            return Err(DbError::config_error(format!(
+                "metrics_listen_addr '{addr}' is not a valid socket address"
+            )));
+        }
         match (&self.tls_cert, &self.tls_key) {
             (Some(_), None) | (None, Some(_)) => {
                 return Err(DbError::config_error(
@@ -420,6 +449,11 @@ impl Config {
                 self.max_connections = parse_usize(key, value)
                     .map_err(|e| e.with_context(format!("line {line_no}")))?;
             }
+            "metrics_listen_addr" => self.metrics_listen_addr = opt_string(value),
+            "http_query_enabled" => {
+                self.http_query_enabled = parse_bool(key, value)
+                    .map_err(|e| e.with_context(format!("line {line_no}")))?;
+            }
             "tls_cert" => self.tls_cert = opt_path(value),
             "tls_key" => self.tls_key = opt_path(value),
             "log_format" => {
@@ -445,6 +479,25 @@ fn opt_path(value: &str) -> Option<PathBuf> {
         None
     } else {
         Some(PathBuf::from(value))
+    }
+}
+
+fn opt_string(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn parse_bool(key: &str, value: &str) -> Result<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => Ok(true),
+        "false" | "0" | "no" | "off" => Ok(false),
+        _ => Err(DbError::config_error(format!(
+            "invalid boolean for '{key}': '{value}'; expected true|false"
+        ))),
     }
 }
 
@@ -720,11 +773,15 @@ mod tests {
                 config_path: Some(&cfg_file),
                 listen_addr: Some("127.0.0.1:7000"),
                 data_dir: None,
+                metrics_listen_addr: Some("127.0.0.1:9187"),
+                http_query_enabled: Some(true),
             },
             [
                 ("SCRUDB_LISTEN_ADDR", "127.0.0.1:6500"),
                 ("SCRUDB_DATA_DIR", "/from/env"),
                 ("SCRUDB_MAX_CONNECTIONS", "75"),
+                ("SCRUDB_METRICS_LISTEN_ADDR", "127.0.0.1:9199"),
+                ("SCRUDB_HTTP_QUERY_ENABLED", "false"),
             ],
             None,
         )
@@ -734,6 +791,11 @@ mod tests {
         assert_eq!(resolved.config.listen_addr, "127.0.0.1:7000");
         assert_eq!(resolved.config.data_dir, PathBuf::from("/from/env"));
         assert_eq!(resolved.config.max_connections, 75);
+        assert_eq!(
+            resolved.config.metrics_listen_addr.as_deref(),
+            Some("127.0.0.1:9187")
+        );
+        assert!(resolved.config.http_query_enabled);
         assert_eq!(resolved.config.wal_sync_mode, WalSyncMode::Fdatasync);
         assert_eq!(
             resolved.config.buffer_pool_size_bytes,
